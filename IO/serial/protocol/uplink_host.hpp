@@ -36,7 +36,7 @@ namespace host_comm
 {
 
 /** @brief 协议版本，字段布局变更时递增。 */
-constexpr uint8_t HOST_PROTOCOL_VERSION = 1;
+constexpr uint8_t HOST_PROTOCOL_VERSION = 2;
 
 /**
  * @brief 上行命令码（MCU → minipc）。

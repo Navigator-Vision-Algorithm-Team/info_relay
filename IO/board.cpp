@@ -22,6 +22,23 @@
 
 namespace info_relay
 {
+namespace
+{
+/**
+ * 敌我颜色判定只看 ID 数值范围（红 1~11，蓝 101~111），与赛季无关；
+ * 这样 board 层不再依赖任何具体赛季的协议命名空间，切换年份时无需改动。
+ */
+bool IsRedRobotId(uint8_t id) { return id >= 1 && id <= 11; }
+bool IsBlueRobotId(uint8_t id) { return id >= 101 && id <= 111; }
+
+/** @brief 兵种名按当前赛季取，仅用于日志。 */
+const char * RobotRoleName(uint8_t id, uint16_t season)
+{
+  if (season == 2026) return referee_comm::v2026::RobotRoleName(id);
+  return referee_comm::v2027::RobotRoleName(id);
+}
+}  // namespace
+
 CommBoard::CommBoard(io::IO::Ptr io, const RelayConfig & cfg)
   : bullet_speed(cfg.board.bullet_speed),
     io_(std::move(io)),
@@ -260,10 +277,6 @@ void CommBoard::on_frame(uint16_t cmd_id)
             "[CommBoard] host 协议版本不一致：固件 {} / 上位机 {}，字段可能错位", version,
             host_comm::HOST_PROTOCOL_VERSION);
         }
-        if (season != 2027) {
-          logger()->warn(
-            "[CommBoard] 裁判转发帧按 2027 赛季解析，固件上报 referee_season={}", season);
-        }
       }
       break;
     }
@@ -281,14 +294,24 @@ void CommBoard::on_frame(uint16_t cmd_id)
       chassis_feedback_.feedback_angle = ch.feedback_angle;
       break;
     }
-    case v2027::GAME_STATUS:
-      handle_game_status(link_.referee.game_status);
+    // 裁判转发帧：以下 cmd_id 两赛季相同，按当前生效赛季取对应解码器的状态。
+    case 0x0001:  // GAME_STATUS
+      if (link_.active_referee_season() == 2026)
+        handle_game_status(link_.referee_2026.game_status);
+      else
+        handle_game_status(link_.referee_2027.game_status);
       break;
-    case v2027::ROBOT_STATUS:
-      handle_robot_status(link_.referee.robot_status);
+    case 0x0201:  // ROBOT_STATUS
+      if (link_.active_referee_season() == 2026)
+        handle_robot_status(link_.referee_2026.robot_status);
+      else
+        handle_robot_status(link_.referee_2027.robot_status);
       break;
-    case v2027::POWER_HEAT_DATA:
-      handle_power_heat(link_.referee.power_heat_data);
+    case 0x0202:  // POWER_HEAT_DATA
+      if (link_.active_referee_season() == 2026)
+        handle_power_heat(link_.referee_2026.power_heat_data);
+      else
+        handle_power_heat(link_.referee_2027.power_heat_data);
       break;
     default:
       // 其余上行/转发帧已经解到 link_ 里，业务侧需要时直接读，不在这里做副作用
@@ -399,12 +422,11 @@ void CommBoard::handle_robot_status(const referee_comm::v2027::robot_status_t & 
   robot_status_received_.store(true);
 
   if (new_team) {
-    // 红方 1~11，蓝方 101~111（蓝方 = 红方 + 100），2/102 为保留位
-    if (referee_comm::v2027::IsValidId(robot_id_)) {
-      const bool own_red = referee_comm::v2027::IsRedId(robot_id_);
+    if (IsRedRobotId(robot_id_) || IsBlueRobotId(robot_id_)) {
+      const bool own_red = IsRedRobotId(robot_id_);
       logger()->info(
         "[CommBoard] 机器人 ID = {}（{}方{}）-> 敌人{}方（enemy_color 配置值仅作兜底）",
-        robot_id_, own_red ? "红" : "蓝", referee_comm::v2027::RobotRoleName(robot_id_),
+        robot_id_, own_red ? "红" : "蓝", RobotRoleName(robot_id_, link_.active_referee_season()),
         own_red ? "蓝" : "红");
     } else if (robot_id_ != 0) {
       logger()->warn(
@@ -417,6 +439,86 @@ void CommBoard::handle_robot_status(const referee_comm::v2027::robot_status_t & 
 }
 
 void CommBoard::handle_power_heat(const referee_comm::v2027::power_heat_data_t & pkt)
+{
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    barrel_heat_ = pkt.shooter_17mm_barrel_heat;
+  }
+  update_heat_gate();
+}
+
+/* ===== 2026 赛季：载荷与 2027 的 0x0001/0x0202 同构，0x0201 少一个弹速上限字段 ===== */
+void CommBoard::handle_game_status(const referee_comm::v2026::game_status_t & pkt)
+{
+  GameStatus gs;
+  gs.game_type = static_cast<uint8_t>(pkt.game_type);
+  gs.game_progress = static_cast<uint8_t>(pkt.game_progress);
+  gs.stage_remain_time = pkt.stage_remain_time;
+  gs.sync_timestamp = pkt.SyncTimeStamp;
+
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    game_status_ = gs;
+  }
+  game_status_received_.store(true);
+
+  if (use_referee_system_) {
+    bool started = gs.game_progress >= static_cast<uint8_t>(game_start_progress_threshold_);
+    bool was_started = game_started_.exchange(started);
+    if (started && !was_started) {
+      logger()->info("[CommBoard] Game started (progress={})", gs.game_progress);
+    } else if (!started && was_started) {
+      logger()->info("[CommBoard] Game ended / returned to pre-game");
+    }
+  }
+}
+
+void CommBoard::handle_robot_status(const referee_comm::v2026::robot_status_t & pkt)
+{
+  RobotStatus rs;
+  rs.robot_id = pkt.robot_id;
+  rs.robot_level = pkt.robot_level;
+  rs.remain_hp = pkt.current_HP;
+  rs.max_hp = pkt.maximum_HP;
+  rs.shooter_cooling_rate = pkt.shooter_barrel_cooling_value;
+  rs.shooter_heat_limit = pkt.shooter_barrel_heat_limit;
+  rs.chassis_power_limit = pkt.chassis_power_limit;
+  // 2026 的 0x0201 没有 bullet_speed_limit 字段，置 0 表示未知。
+  rs.bullet_speed_limit = 0.0f;
+  rs.mains_power_gimbal = pkt.power_management_gimbal_output != 0;
+  rs.mains_power_chassis = pkt.power_management_chassis_output != 0;
+  rs.mains_power_shooter = pkt.power_management_shooter_output != 0;
+
+  bool new_team = false;
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    if (robot_id_ != pkt.robot_id) {
+      robot_id_ = pkt.robot_id;
+      new_team = true;
+    }
+    heat_limit_ = pkt.shooter_barrel_heat_limit;
+    robot_status_ = rs;
+  }
+  robot_status_received_.store(true);
+
+  if (new_team) {
+    if (IsRedRobotId(robot_id_) || IsBlueRobotId(robot_id_)) {
+      const bool own_red = IsRedRobotId(robot_id_);
+      logger()->info(
+        "[CommBoard] 机器人 ID = {}（{}方{}）-> 敌人{}方（enemy_color 配置值仅作兜底）",
+        robot_id_, own_red ? "红" : "蓝", RobotRoleName(robot_id_, link_.active_referee_season()),
+        own_red ? "蓝" : "红");
+    } else if (robot_id_ != 0) {
+      logger()->warn(
+        "[CommBoard] 收到非法 robot_id={}（应为红 1~11 / 蓝 101~111），敌我颜色继续用配置值",
+        robot_id_);
+    }
+  }
+
+  update_heat_gate();
+}
+
+void CommBoard::handle_power_heat(const referee_comm::v2026::power_heat_data_t & pkt)
 {
   {
     std::lock_guard<std::mutex> lock(status_mutex_);
@@ -462,9 +564,9 @@ uint8_t CommBoard::robot_id() const
 std::optional<bool> CommBoard::own_team_red() const
 {
   std::lock_guard<std::mutex> lock(status_mutex_);
-  // 红方 1~11、蓝方 101~111；0 与越界值一律当作"未知"，交给调用方用配置兜底
-  if (referee_comm::v2027::IsRedId(robot_id_)) return true;
-  if (referee_comm::v2027::IsBlueId(robot_id_)) return false;
+  // 红方 1~11、蓝方 101~111；0 与越界值一律当作“未知”，交给调用方用配置兜底
+  if (IsRedRobotId(robot_id_)) return true;
+  if (IsBlueRobotId(robot_id_)) return false;
   return std::nullopt;
 }
 

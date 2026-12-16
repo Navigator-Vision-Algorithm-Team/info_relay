@@ -19,6 +19,7 @@
 #include "IO/serial/protocol/uplink_host.hpp"
 #include "IO/serial/protocol/frame.hpp"
 #include "IO/serial/protocol/uplink_referee.hpp"
+#include "IO/serial/protocol/uplink_referee_2026.hpp"
 
 namespace info_relay
 {
@@ -38,8 +39,26 @@ public:
 
   /** @brief MCU 上行帧（0x0500~0x0505）。 */
   host_comm::Protocol host;
-  /** @brief 下位机转发的裁判系统帧（按赛季解析）。 */
-  referee_comm::v2027::Protocol referee;
+  /** @brief 下位机转发的裁判系统帧：2027 赛季解码器（默认生效）。 */
+  referee_comm::v2027::Protocol referee_2027;
+  /** @brief 下位机转发的裁判系统帧：2026 赛季解码器。 */
+  referee_comm::v2026::Protocol referee_2026;
+  /**
+   * @brief 当前生效的赛季裁判解码器。
+   * @details 收到 0x0500 握手帧后按 referee_season 自动切换；未握手前默认 2027。
+   * 业务读取请通过本指针，避免直接依赖某个赛季的具体类型。
+   */
+  referee_comm::Protocol * referee = &referee_2027;
+
+  /**
+   * @brief 依据 0x0500.referee_season 切换裁判解码器。
+   * @param[in] season 年份，如 2026 / 2027。
+   * @return 识别到受支持赛季并已切换时为 true；未知年份告警并保持原解码器时为 false。
+   * @note 同一年份重复调用不再重置解码器/刷屏告警。
+   */
+  bool select_referee_season(uint16_t season);
+  /** @brief 当前生效的裁判赛季年份（默认 2027）。 */
+  uint16_t active_referee_season() const { return active_season_; }
 
   /** @brief 最近一次回显/回环收到的下行自瞄帧，未收到时为空。 */
   std::optional<AimFields> last_aim_downlink;
@@ -54,6 +73,12 @@ public:
 
   /** @brief 云台构型（0 无，1 gimbal，2 gimbal_DoubleYaw，3 gimbal_Fold），来自 0x0500。 */
   uint8_t gimbal_type() const { return host.version.gimbal_type; }
+
+private:
+  /** @brief 当前生效的赛季年份。 */
+  uint16_t active_season_ = 2027;
+  /** @brief 上一次 0x0500 上报的年份，用于去重（握手帧 1Hz）。 */
+  uint16_t last_seen_season_ = 0;
 };
 
 }  // namespace info_relay

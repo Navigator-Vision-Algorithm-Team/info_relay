@@ -33,8 +33,10 @@ heat_stop_margin: 10
 use_referee_system: false
 # 比赛中对应的 game_progress
 game_start_progress_threshold: 4
-# IMU 安装轴：upper 小 yaw 板 / lower 大 yaw 轴
-gimbal_imu_axis: lower
+# IMU 安装轴：upper 小 yaw 板（主相机，本项目实车）/ lower 大 yaw 轴
+# 0x0503 的 yaw_angle 是相机/枪管世界系 yaw；改成 lower 会让 upper/lower 整体差一个关节角，
+# 表现为初始化把云台拉回零位、跟踪时瞄准角反向偏转。
+gimbal_imu_axis: upper
 
 #####-----跨进程通信-----#####
 # 主题名前缀：实际主题为 <prefix>/imu、<prefix>/cmd_aim 等

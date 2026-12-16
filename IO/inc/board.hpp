@@ -178,6 +178,9 @@ private:
   void handle_game_status(const referee_comm::v2027::game_status_t & pkt);
   void handle_robot_status(const referee_comm::v2027::robot_status_t & pkt);
   void handle_power_heat(const referee_comm::v2027::power_heat_data_t & pkt);
+  void handle_game_status(const referee_comm::v2026::game_status_t & pkt);
+  void handle_robot_status(const referee_comm::v2026::robot_status_t & pkt);
+  void handle_power_heat(const referee_comm::v2026::power_heat_data_t & pkt);
   // 热量门限状态机：接近上限锁定开火，回落后解锁（仅在接收线程内调用）
   void update_heat_gate();
 
