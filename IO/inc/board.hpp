@@ -56,8 +56,12 @@ public:
   // 双yaw 平台请改用 imu_state_at()，因为大yaw 只有 yaw、pitch/roll 属于小yaw。
   Eigen::Quaterniond imu_at(std::chrono::steady_clock::time_point timestamp);
 
-  // 发：通用发送引擎按本兵种×年份清单里的 Tx 行编码；清单里没登记为 Tx 的包不会生成发送路径
+  // 发：通用发送引擎按本兵种×年份清单里的 Tx 行编码；清单里没登记为 Tx 的包不会生成发送路径。
+  // Profile 默认是当前生效清单（registry::Active），模板化让 if constexpr 的丢弃分支不实例化：
+  // 例如英雄/步兵清单未登记 NAV 时，send(NavCommand) 仍可调用但退化为空操作，不会引用缺失的类型别名。
+  template <class Profile = registry::Active>
   void send(Command command) const;
+  template <class Profile = registry::Active>
   void send(NavCommand command) const;
 
   // Game / match state（来自下位机转发的裁判 0x0001 / 0x0201）
@@ -178,7 +182,10 @@ private:
 
   // 解码器每解出一帧回调一次（接收线程内），把载荷搬进本类的业务状态
   void on_frame(uint16_t cmd_id);
-  void handle_gimbal(const Active::GimbalStatusRx::Payload & pkt);
+  // 模板参数 Pkt 是该兵种清单登记的 0x0503 Payload：英雄版 14 字节（单 yaw，无 upper_yaw_angle），
+  // 其余兵种为 22 字节通用版；用 if constexpr(requires) 兼容两种字段布局（见 board.cpp）。
+  template <class Pkt>
+  void handle_gimbal(const Pkt & pkt);
   void handle_game_status(const GameStatus & gs);
   void handle_robot_status(const RobotStatus & rs);
   void handle_power_heat(uint16_t heat);
@@ -227,6 +234,8 @@ private:
   // 0x0503 的 yaw_angle 是 IMU（相机/枪管）世界系 yaw。双yaw 平台上 IMU 装在小yaw 板，
   // 因此 小yaw 世界角 = yaw_angle，大yaw 世界角 = yaw_angle - upper_yaw_angle。
   // 若实车把 IMU 装在大yaw 轴上，把 gimbal_imu_axis 配成 lower 即可互换。
+  // 英雄的 0x0503 是单 yaw 版本（14 字节，下位机不发大 yaw，无 upper_yaw_angle / fold_yaw_angle），
+  // 只有一个 yaw 值，upper 与 lower 恒相等（差值为 0）。
   bool imu_on_upper_axis_ = true;
 
   // 对外观测量：接收线程写、relay 主循环读，用原子量避免加锁

@@ -18,7 +18,7 @@
 | `IO/can/` | SocketCAN 实现与 CAN 分片层（`IO/can/protocol/`） |
 | `protocol/common/` | 与兵种无关的链路层：`crc.hpp`（CRC8/CRC16）、`frame.hpp`（0xA5 分帧器 `proto::Receiver`） |
 | `protocol/packet/` | 数据包机制：`schema.hpp`（字段类型 `FieldType`、字段描述 `FieldDesc`、`PacketSchema`、`ValidateSchema`）、`rx.hpp/.cpp`（全工程唯一的接收引擎 `packet::Rx`）、`tx.hpp/.cpp`（全工程唯一的发送引擎：`EncodeFrame` / `ParseArgs` / `ArgUsage` / `FormatPayload`）、`tx_frame.hpp`（发包整帧头 + CRC16） |
-| `protocol/packets/` | 数据包 schema（每包一个目录，只写「数据长什么样」）：`referee/v2026/…`（10 个）、`referee/v2027/…`（9 个）裁判包；`host/v2/…`（6 个）下位机 Host v2 上行状态包；`host/v2/tx/…`（2 个，`aim` / `nav`）下位机下行指令包 |
+| `protocol/packets/` | 数据包 schema（每包一个目录，只写「数据长什么样」）：`referee/v2026/…`（10 个）、`referee/v2027/…`（9 个）裁判包；`host/v2/…`（6 个通用）下位机 Host v2 上行状态包；`host/v2/hero/gimbal_status/`（1 个，英雄专用单 yaw 0x0503，14 字节）下位机 Host v2 英雄上行包；`host/v2/tx/…`（2 个，`aim` / `nav`）下位机下行指令包 |
 | `protocol/registry/role_year.hpp` | 兵种×年份清单公共类型：`Role`（兵种）、`Year`（赛季年份）、`Direction`（Rx/Tx/Both）、`RoleYearPacket`、`FindPacket` / `HasPacket`、`ValidateProfile` |
 | `protocol/roles/<兵种>_<年份>.hpp` | 兵种×年份清单：数据包枚举 + `RoleYearPacket` 记录表（当前 `hero`/`infantry`/`sentry` × `2026`/`2027` 共六个） |
 | `cmake/` | `active_profile.hpp.in`（生成中转进程生效清单 `Active`）、`tool_profile.hpp.in`（生成接收/发送工具目标清单 `Profile`） |
@@ -57,10 +57,17 @@ protocol/packets/<来源>/<年份>/<包名>/schema.hpp
     写下这一行时该包的「收发方向 + 内部字段布局」就被清单记住，后续创建接收 / 发送直接用这个枚举和记录表；
   - 清单结构体（如 `Infantry2027`）：`kRole` / `kYear` / `kName` / `kTitle` / `PacketEnum` / `kPackets` /
     `kPacketCount`，以及给业务层用的别名（`GameStatusRx`、`RobotStatusRx`、`PowerHeatRx`、`HostVersionRx`、
-    `ChassisStatusRx`、`GimbalStatusRx`、`AimTx`、`NavTx`）。
+    `ChassisStatusRx`、`GimbalStatusRx`、`AimTx`，以及哨兵才有的 `NavTx`）。
   - `ValidateProfile<Profile>()` 为 `static_assert` 编译期校验：schema 合法、行命令号与 schema 一致、方向合法、同方向无重复。
-- 当前六个组合：2026 各 16 个 Rx（比 2027 多 `ROBOT_POS` 0x0203）+ 2 个 Tx；2027 各 15 个 Rx + 2 个 Tx；
-  Tx 均为 `AIM 0x0400`、`NAV 0x0401`。schema 共 27 份（10 + 9 + 6 + 2）。
+- 当前六个组合：Rx 侧三个兵种完全相同，2026 各 16 个 Rx（比 2027 多 `ROBOT_POS` 0x0203），2027 各 15 个 Rx；
+  Tx 侧哨兵（`sentry_2026` / `sentry_2027`）2 个（`AIM 0x0400`、`NAV 0x0401`），英雄与步兵（手控底盘、只做辅助瞄准）
+  各 1 个（只有 `AIM 0x0400`，不登记 `NAV`）。schema 共 28 份（10 + 9 + 7 + 2）。
+- 兵种协议差异：英雄（`hero_2026` / `hero_2027`）的 `GIMBAL_STATUS 0x0503` 单独登记英雄版 schema
+  （`protocol/packets/host/v2/hero/gimbal_status/schema.hpp`，14 字节，只有 `yaw_angle` 一个 yaw 值）；
+  其余兵种共用通用版（`host/v2/gimbal_status/schema.hpp`，22 字节，含 `upper_yaw_angle` / `fold_yaw_angle`）。
+  `IO/board.cpp` 的 `handle_gimbal` 用 `if constexpr (requires { pkt.upper_yaw_angle; })` 兼容两种布局：英雄版 upper = lower = imu_yaw。
+- 收发方向差异：`NAV 0x0401` 只登记在 `sentry_2026` / `sentry_2027`。英雄与步兵的清单不含 `NAV` 枚举、记录行和 `NavTx` 别名，
+  `info_relay` 只创建 `cmd_aim` 订阅，`cmd_nav` 与 `CommBoard::send(NavCommand)` 的 NAV 编码分支不会被编译/实例化。
 - 新增数据包：在 `protocol/packets/.../<包名>/schema.hpp` 写一份 schema，再到目标兵种×年份清单里加枚举值、
   加一行记录（方向 + schema 指针）；不需要写任何收 / 发代码，也不改 `protocol/packet/rx.cpp`、`tx.cpp`。
   若要暴露给业务层，在清单结构体里加别名并在 `IO/board.cpp` 处理即可。
@@ -81,10 +88,13 @@ CMake 在 configure 阶段解析兵种与年份，生成 `build/generated/active
 
 - 接收侧：`packet::Rx` 按清单只建 `Rx` 行的槽位、只解析 `Rx` 行；`packet::Rx` 是运行时按清单查表，
   但清单一经编译固定，未登记的 `cmd_id` 不进入任何解析路径，只记 `UnknownCommand`。
-- 发送侧：`CommBoard::send(Command)` / `send(NavCommand)` 用 `if constexpr (kAimRow != nullptr)` /
-  `if constexpr (kNavRow != nullptr)`（`registry::FindPacket<Active>(cmd, Direction::Tx)`）决定是否编译该分支；
-  `src/relay.cpp` 用 `if constexpr (registry::HasPacket<Active>(0x0400/0x0401, Direction::Tx))` 决定是否创建
-  `cmd_aim` / `cmd_nav` 订阅与轮询路径。清单没登记该 Tx 行，对应发送代码根本不会编进 `info_relay`。
+- 发送侧：`CommBoard::send(Command)` / `send(NavCommand)` 是模板成员（`template <class Profile = registry::Active>`），
+  内部用 `if constexpr (registry::HasPacket<Profile>(0x0400/0x0401, Direction::Tx))` 决定是否实例化组帧与写链路的分支；
+  未登记的 Profile（例如英雄/步兵的 NAV）不会实例化依赖 `Profile::NavTx` 的丢弃分支，退化为空操作。
+  `IO/board.cpp` 末尾显式实例化 `send<registry::Active>`，供 `src/relay.cpp` 按默认实参调用。
+  `src/relay.cpp` 用 `if constexpr (registry::HasPacket<registry::Active>(0x0400/0x0401, Direction::Tx))` 决定是否创建
+  `cmd_aim` / `cmd_nav` 订阅与轮询路径。清单没登记该 Tx 行，对应订阅和发送代码根本不会编进 `info_relay`
+  （可在二进制里检查字符串：英雄/步兵只有 `cmd_aim`，哨兵同时有 `cmd_aim` 与 `cmd_nav`）。
 - 工具侧：`ir_packet_rx` 只枚举行清单的 `Rx` 行、`ir_packet_tx` 只枚举 `Tx` 行，`--list`、参数检查与可发帧集合都来自目标清单。
 
 新增兵种×年份组合：在 `protocol/roles/` 新增一份清单（写明枚举 + 记录表 + 结构体）并在 `CMakeLists.txt` 的角色 / 年份校验处支持即可。
@@ -122,8 +132,9 @@ CMake 在 configure 阶段解析兵种与年份，生成 `build/generated/active
 
 `cmd_aim` / `cmd_nav` 两个订阅主题是否创建，由生效清单 `protocol/roles/<兵种>_<年份>.hpp` 是否登记了
 对应 Tx 行（`0x0400 AIM` / `0x0401 NAV`）在编译期决定（`registry::HasPacket<Active>` + `if constexpr`）：
-当前三个兵种、两个年份都登记了这两个包；若某兵种×年份清单不包含对应 Tx 行，relay 不再编译订阅分支、
-也不再向下位机写该帧。其余五个发布主题与兵种无关，始终存在。
+哨兵（`sentry_2026` / `sentry_2027`）登记了 `AIM` 与 `NAV`，两个订阅都创建；
+英雄与步兵（手控底盘、只做辅助瞄准）只登记 `AIM`，只创建 `cmd_aim`，不创建 `cmd_nav`，也不再向下位机写 `0x0401`。
+其余五个发布主题与兵种无关，始终存在。
 
 时间基准：所有 `t_ns` 都是本机 `steady_clock` 纳秒计数。同一台机器上可以直接比较，
 **禁止在订阅侧重新打时间戳**，否则插值与延迟统计都会失真。
@@ -165,12 +176,13 @@ CMake 在 configure 阶段解析兵种与年份，生成 `build/generated/active
 
 | 帧 | cmd_id | data 段 | schema | 说明 |
 | --- | --- | --- | --- | --- |
-| 自瞄控制 | `0x0400` | 9 字节 | `protocol/packets/host/v2/tx/aim/schema.hpp` | `pitch(f32) / yaw(f32) / shoot(u8)` |
-| 导航速度 | `0x0401` | 16 字节 | `protocol/packets/host/v2/tx/nav/schema.hpp` | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)` |
+| 自瞄控制 | `0x0400` | 9 字节 | `protocol/packets/host/v2/tx/aim/schema.hpp` | `pitch(f32) / yaw(f32) / shoot(u8)`；三个兵种都登记 |
+| 导航速度 | `0x0401` | 16 字节 | `protocol/packets/host/v2/tx/nav/schema.hpp` | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)`；仅哨兵登记 |
 
 编码由通用发送引擎的 `EncodeFrame(schema, ...)` 完成（帧头 + schema 长度载荷 + CRC16，见 `protocol/packet/tx_frame.hpp`）；
-`IO/board.cpp` 的 `CommBoard::send` 用 `constexpr const RoleYearPacket * row = registry::FindPacket<Active>(0x0400/0x0401, Direction::Tx)`
-配合 `if constexpr (row != nullptr)` 在编译期判断该组合是否登记了对应 Tx 行：登记了才编译组帧与加锁写链路，没登记则不编译、不发送。
+`IO/board.cpp` 的 `CommBoard::send` 是模板成员（默认实参 `registry::Active`），用
+`if constexpr (registry::HasPacket<Profile>(0x0400/0x0401, Direction::Tx))` 在编译期判断该组合是否登记了对应 Tx 行：
+登记了才实例化组帧与加锁写链路；没登记（英雄/步兵的 `NAV`）则该分支不实例化、不发送，调用退化为空操作。
 若线缆回环或下位机回显这两帧，命令号不在清单的 Rx 行里，会按 `UnknownCommand` 告警忽略。
 
 **接收**：`packet::Rx`（通用接收引擎）按清单只解析 Rx 行，把每个包的原始载荷写入独立槽位；`IO/board.cpp` 在各状态包回调时
@@ -180,7 +192,7 @@ CMake 在 configure 阶段解析兵种与年份，生成 `build/generated/active
 
 | 输出 | 来源帧 | 失败语义 |
 | --- | --- | --- |
-| `Imu` | 0x0503 + 0x0500 缓存 | 校验失败丢帧，只在 `Health.crc_errors` 累加 |
+| `Imu` | 0x0503 + 0x0500 缓存 | 校验失败丢帧，只在 `Health.crc_errors` 累加；英雄 0x0503 为单 yaw 14 字节版，upper = lower = yaw_angle（差值为 0） |
 | `Chassis` | 0x0502 | 同上 |
 | `Robot` | 0x0201 + 0x0202 | 未收到时保持上次值，`valid_mask` 对应位为 0 |
 | `Game` | 0x0001 | 未收到时 `valid=0`、`in_battle=0` |
@@ -234,7 +246,8 @@ cmake --build build --parallel
 ./build/ir_packet_tx --list
 ./build/ir_packet_tx --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1
 # 帧 0x0400 AIM seq=0 长度 18 字节，HEX: A5 09 00 00 4D 00 04 CD CC CC 3D CD CC 4C 3E 01 C2 50
-./build/ir_packet_tx --device /dev/ttyUSB0 --packet NAV --vx 1.5 --vy 0.5 --wz 0.3 --target-angle 1.0
+./build/ir_packet_tx --device /dev/ttyUSB0 --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1
+# NAV 只在哨兵清单里；英雄/步兵目标会报「不在本目标的 Tx 清单里」
 ```
 
 换目标兵种×年份（例如英雄 × 2026）：
@@ -243,7 +256,7 @@ cmake --build build --parallel
 cmake -S . -B build_hero2026 -DINFO_RELAY_TOOL_ROLE=hero -DINFO_RELAY_TOOL_YEAR=2026
 cmake --build build_hero2026 --parallel
 ./build_hero2026/ir_packet_rx --list     # 16 个 Rx 包（含 0x0203 ROBOT_POS）
-./build_hero2026/ir_packet_tx --list     # 2 个 Tx 包（0x0400 AIM / 0x0401 NAV）
+./build_hero2026/ir_packet_tx --list     # 1 个 Tx 包（0x0400 AIM）
 ```
 
 验证方式：两种工具的 `--list` 会打印实际编入的兵种、年份、Rx/Tx 包清单；发送工具不给 `--device` 时只编码并打印

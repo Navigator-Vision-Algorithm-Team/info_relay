@@ -177,16 +177,17 @@ void CommBoard::update_imu_samples()
   }
 }
 
+template <class Profile>
 void CommBoard::send(Command command) const
 {
   // 通用发送引擎：只有当前兵种×年份清单里登记为 Tx 的 0x0400 才生成对应的发送路径
-  if constexpr (registry::HasPacket<Active>(0x0400, registry::Direction::Tx)) {
+  if constexpr (registry::HasPacket<Profile>(0x0400, registry::Direction::Tx)) {
     constexpr const registry::RoleYearPacket * kAimRow =
-      registry::FindPacket<Active>(0x0400, registry::Direction::Tx);
+      registry::FindPacket<Profile>(0x0400, registry::Direction::Tx);
     try {
       std::lock_guard<std::mutex> lock(send_mutex_);
-      using AimTx = Active::AimTx;
-      AimTx::Payload payload{};
+      using AimTx = typename Profile::AimTx;
+      typename AimTx::Payload payload{};
       payload.pitch = static_cast<float>(command.pitch);
       payload.yaw = static_cast<float>(command.yaw);
       payload.shoot = command.shoot ? 1 : 0;
@@ -204,16 +205,17 @@ void CommBoard::send(Command command) const
   }
 }
 
+template <class Profile>
 void CommBoard::send(NavCommand command) const
 {
   // 通用发送引擎：只有当前兵种×年份清单里登记为 Tx 的 0x0401 才生成对应的发送路径
-  if constexpr (registry::HasPacket<Active>(0x0401, registry::Direction::Tx)) {
+  if constexpr (registry::HasPacket<Profile>(0x0401, registry::Direction::Tx)) {
     constexpr const registry::RoleYearPacket * kNavRow =
-      registry::FindPacket<Active>(0x0401, registry::Direction::Tx);
+      registry::FindPacket<Profile>(0x0401, registry::Direction::Tx);
     try {
       std::lock_guard<std::mutex> lock(send_mutex_);
-      using NavTx = Active::NavTx;
-      NavTx::Payload payload{};
+      using NavTx = typename Profile::NavTx;
+      typename NavTx::Payload payload{};
       payload.vx = static_cast<float>(command.vx);
       // 上位机 vy 左移为正，下位机线格式左移为负，发送前取反
       payload.vy = static_cast<float>(-command.vy);
@@ -232,6 +234,10 @@ void CommBoard::send(NavCommand command) const
     (void)command;
   }
 }
+
+// 显式实例化当前生效清单：模板定义只在本翻译单元可见，外部（relay.cpp）按默认实参调用时需要该符号
+template void CommBoard::send<registry::Active>(Command) const;
+template void CommBoard::send<registry::Active>(NavCommand) const;
 
 GameStatus CommBoard::game_status() const
 {
@@ -379,18 +385,22 @@ void CommBoard::on_frame(uint16_t cmd_id)
   }
 }
 
-void CommBoard::handle_gimbal(const Active::GimbalStatusRx::Payload & pkt)
+template <class Pkt>
+void CommBoard::handle_gimbal(const Pkt & pkt)
 {
   // 使能位随姿态流 500Hz 下发，翻转即时送达；relay 原样转发给视觉侧，不做二次裁决
   gimbal_enabled_.store(pkt.gimbal_enable != 0, std::memory_order_relaxed);
   autoaim_enabled_.store(pkt.autoaim_enabled != 0, std::memory_order_relaxed);
 
   /*
-    0x0503 只给「IMU 世界系姿态 + 小yaw 关节角」，双yaw 的两个轴要自己复合：
-      · yaw_angle 是 IMU（相机/枪管）世界系 yaw，即小yaw 板的世界朝向
-      · upper_yaw_angle 是小yaw 相对大yaw 的关节角
-    因此 小yaw 世界角 = yaw_angle，大yaw 世界角 = yaw_angle - upper_yaw_angle。
-    单yaw 构型的 upper_yaw_angle 恒为 0，两个角自动相等。
+    0x0503 的 yaw 字段随兵种不同（见 protocol/packets/host/v2/... 各清单登记的 schema）：
+      · 通用版（哨兵 / 步兵等，22 字节）：给「IMU 世界系姿态 + 小yaw 关节角」，双yaw 的两个轴要自己复合：
+          yaw_angle 是 IMU（相机/枪管）世界系 yaw，即小yaw 板的世界朝向；
+          upper_yaw_angle 是小yaw 相对大yaw 的关节角；
+          小yaw 世界角 = yaw_angle，大yaw 世界角 = yaw_angle - upper_yaw_angle。
+        单yaw 构型的 upper_yaw_angle 恒为 0，两个角自动相等。
+      · 英雄专用版（14 字节）：下位机不发送大 yaw，只上报一个 yaw 值（yaw_angle），
+        没有 upper_yaw_angle / fold_yaw_angle 字段；上下两个 yaw 轴取同一个角度（关节角恒为 0）。
   */
   const double pitch = pkt.pitch_angle;
   const double roll = pkt.roll_angle;
@@ -398,14 +408,18 @@ void CommBoard::handle_gimbal(const Active::GimbalStatusRx::Payload & pkt)
 
   double upper = imu_yaw;
   double lower = imu_yaw;
-  const uint8_t gimbal_type = gimbal_type_.load(std::memory_order_relaxed);
-  if (gimbal_type == 2) {  // gimbal_DoubleYaw
-    if (imu_on_upper_axis_) {
-      upper = imu_yaw;
-      lower = imu_yaw - pkt.upper_yaw_angle;
-    } else {
-      lower = imu_yaw;
-      upper = imu_yaw + pkt.upper_yaw_angle;
+  double joint = 0.0;  // 小yaw 相对大yaw 的关节角；英雄单 yaw 版本无此字段，恒为 0
+  if constexpr (requires { pkt.upper_yaw_angle; }) {
+    joint = pkt.upper_yaw_angle;
+    const uint8_t gimbal_type = gimbal_type_.load(std::memory_order_relaxed);
+    if (gimbal_type == 2) {  // gimbal_DoubleYaw
+      if (imu_on_upper_axis_) {
+        upper = imu_yaw;
+        lower = imu_yaw - joint;
+      } else {
+        lower = imu_yaw;
+        upper = imu_yaw + joint;
+      }
     }
   }
 
@@ -414,10 +428,10 @@ void CommBoard::handle_gimbal(const Active::GimbalStatusRx::Payload & pkt)
 
   if (!first_imu_received_) {
     first_imu_received_ = true;
-    const double joint = pkt.upper_yaw_angle;
+    const uint8_t gimbal_type = gimbal_type_.load(std::memory_order_relaxed);
     logger()->info(
       "[CommBoard] First gimbal frame received (gimbal_type={} pitch={:.3f} roll={:.3f} "
-      "yaw={:.3f} upper_yaw_angle={:.3f} -> upper={:.3f} lower={:.3f} rad) — unblocking",
+      "yaw={:.3f} joint={:.3f} -> upper={:.3f} lower={:.3f} rad) — unblocking",
       gimbal_type, pitch, roll, imu_yaw, joint, upper, lower);
   }
 

@@ -76,8 +76,17 @@ docs/                    设计说明
 没登记进清单的命令号不会进入任何一条收发路径（接收引擎按 `LengthMismatch`/`UnknownCommand` 处理，发送工具直接拒绝）。
 
 当前六个兵种×年份组合（`hero` / `infantry` / `sentry` × `2026` / `2027`）：2026 各登记 16 个 `Rx` 包，
-2027 各登记 15 个 `Rx` 包；三个兵种均登记 2 个 `Tx` 包（`0x0400 AIM` / `0x0401 NAV`）。
-schema 共 27 份：2026 裁判 10、2027 裁判 9、下位机 v2 上行 6、下位机 v2 下行 2。
+2027 各登记 15 个 `Rx` 包。`Tx` 包按兵种区分：哨兵（`sentry_2026` / `sentry_2027`）各登记 2 个
+（`0x0400 AIM` / `0x0401 NAV`）；英雄与步兵是手控底盘、只做辅助瞄准，各登记 1 个（只有 `0x0400 AIM`，不登记 `NAV`）。
+schema 共 28 份：2026 裁判 10、2027 裁判 9、下位机 v2 上行 7、下位机 v2 下行 2。
+
+兵种间的协议差异目前只有一处：英雄的 `0x0503 GIMBAL_STATUS` 用独立 schema
+（`protocol/packets/host/v2/hero/gimbal_status/schema.hpp`，14 字节）——下位机不发送大 yaw，只有一个 `yaw_angle`；
+其余兵种共用 22 字节通用版（`host/v2/gimbal_status/schema.hpp`，含 `upper_yaw_angle` / `fold_yaw_angle`）。
+`hero_2026` 与 `hero_2027` 清单都登记英雄版；其余包三个兵种完全一致。
+
+收发方向上的兵种差异：`NAV 0x0401` 只登记在 `sentry_2026` / `sentry_2027`，英雄和步兵的清单里既没有这个枚举、
+也没有对应记录行和 `NavTx` 别名——手控底盘不需要 relay 下发速度，`info_relay` 不会创建 `cmd_nav` 订阅、也不会发送该帧。
 
 ### 兵种与年份配置（编译期）
 
@@ -90,7 +99,10 @@ schema 共 27 份：2026 裁判 10、2027 裁判 9、下位机 v2 上行 6、下
 
 `cmd_aim` / `cmd_nav` 两个订阅主题是否建立、`CommBoard::send` 的对应发送分支是否编译，由生效清单
 `protocol/roles/<兵种>_<年份>.hpp` 里是否登记了对应 `Tx` 行（`0x0400 AIM` / `0x0401 NAV`）在编译期决定
-（`registry::HasPacket<Active>` + `if constexpr`）；当前三个兵种、两个年份都登记了这两个包。
+（`registry::HasPacket<Active>` + `if constexpr`）。哨兵两个年份都登记了 `AIM` 与 `NAV`；英雄/步兵只登记 `AIM`，
+因此它们的 `info_relay` 只创建 `cmd_aim` 订阅，`cmd_nav` 订阅与发送路径不会编进可执行文件。
+`CommBoard::send` 本身是模板成员（默认实参 `registry::Active`），未登记方向的 `if constexpr` 分支不会实例化，
+所以调用方仍可写 `board.send(NavCommand{...})` 而不会因缺少 `NavTx` 别名编译失败，只是退化为空操作。
 
 ## 职责边界
 
@@ -161,19 +173,20 @@ CMake configure 时会打印实际生效的编译期配置，例如 `[info_relay
 
 ./build/ir_packet_tx --list                  # 列出本可执行文件编入的 Tx 数据包及每个包的参数用法
 ./build/ir_packet_tx --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1   # 不给 --device：只编码，打印载荷与 HEX
-./build/ir_packet_tx --device /dev/ttyUSB0 --packet NAV --vx 1.5 --vy 0.5 --wz 0.3 --target-angle 1.0
+./build/ir_packet_tx --device /dev/ttyUSB0 --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1
+# NAV 只有哨兵清单登记；默认步兵/英雄目标会报「不在本目标的 Tx 清单里」
 ```
 
 `ir_packet_tx --packet` 接受该兵种×年份清单里的包名（与清单 `PacketEnum` 的枚举名一致，大小写不敏感）或命令号
 （如 `0x0400`），但只能选该清单登记为 `Tx` 的包；选了未登记的包会直接报错并列出可用包。
 
-切换工具目标兵种×年份（示例：英雄 × 2026，清单里 16 个 Rx 自动成为接收工具的全部可解析包，2 个 Tx 成为发送工具的全部可发帧）：
+切换工具目标兵种×年份（示例：英雄 × 2026，清单里 16 个 Rx 自动成为接收工具的全部可解析包，只有 1 个 Tx（`AIM 0x0400`）成为发送工具的全部可发帧）：
 
 ```bash
 cmake -S . -B build_tool_hero2026 -DINFO_RELAY_TOOL_ROLE=hero -DINFO_RELAY_TOOL_YEAR=2026
 cmake --build build_tool_hero2026 --parallel
 ./build_tool_hero2026/ir_packet_rx --list     # 16 个 Rx 包（含 0x0203 ROBOT_POS）
-./build_tool_hero2026/ir_packet_tx --list     # 2 个 Tx 包（0x0400 AIM / 0x0401 NAV）
+./build_tool_hero2026/ir_packet_tx --list     # 1 个 Tx 包（0x0400 AIM；英雄不发 NAV）
 ```
 
 ## 运行

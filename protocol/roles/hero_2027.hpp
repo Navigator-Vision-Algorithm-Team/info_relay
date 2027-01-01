@@ -37,11 +37,10 @@
 #include "protocol/packets/referee/v2027/projectile_allowance/schema.hpp"
 #include "protocol/packets/referee/v2027/sentry_info/schema.hpp"
 #include "protocol/packets/host/v2/tx/aim/schema.hpp"
-#include "protocol/packets/host/v2/tx/nav/schema.hpp"
 #include "protocol/packets/host/v2/host_version/schema.hpp"
 #include "protocol/packets/host/v2/robot_status/schema.hpp"
 #include "protocol/packets/host/v2/chassis_status/schema.hpp"
-#include "protocol/packets/host/v2/gimbal_status/schema.hpp"
+#include "protocol/packets/host/v2/hero/gimbal_status/schema.hpp"
 #include "protocol/packets/host/v2/shoot_status/schema.hpp"
 #include "protocol/packets/host/v2/host_log/schema.hpp"
 
@@ -61,7 +60,6 @@ enum class hero_2027_packets : uint16_t
   PROJECTILE_ALLOWANCE = 0x0208,
   SENTRY_INFO = 0x020D,
   AIM = 0x0400,
-  NAV = 0x0401,
   HOST_VERSION = 0x0500,
   HOST_ROBOT_STATUS = 0x0501,
   CHASSIS_STATUS = 0x0502,
@@ -82,11 +80,10 @@ inline constexpr RoleYearPacket kHero2027Packets[] = {
   {0x0208, Direction::Rx, "PROJECTILE_ALLOWANCE", &packet::referee::v2027::projectile_allowance::kSchema},
   {0x020D, Direction::Rx, "SENTRY_INFO", &packet::referee::v2027::sentry_info::kSchema},
   {0x0400, Direction::Tx, "AIM", &packet::host::v2::tx::aim::kSchema},
-  {0x0401, Direction::Tx, "NAV", &packet::host::v2::tx::nav::kSchema},
   {0x0500, Direction::Rx, "HOST_VERSION", &packet::host::v2::host_version::kSchema},
   {0x0501, Direction::Rx, "HOST_ROBOT_STATUS", &packet::host::v2::robot_status::kSchema},
   {0x0502, Direction::Rx, "CHASSIS_STATUS", &packet::host::v2::chassis_status::kSchema},
-  {0x0503, Direction::Rx, "GIMBAL_STATUS", &packet::host::v2::gimbal_status::kSchema},
+  {0x0503, Direction::Rx, "GIMBAL_STATUS", &packet::host::v2::hero::gimbal_status::kSchema},
   {0x0504, Direction::Rx, "SHOOT_STATUS", &packet::host::v2::shoot_status::kSchema},
   {0x0505, Direction::Rx, "HOST_LOG", &packet::host::v2::host_log::kSchema},
 };
@@ -124,16 +121,14 @@ struct Hero2027
     static constexpr uint16_t kCmdId = packet::host::v2::chassis_status::kCmdId;
   };
   struct GimbalStatusRx {
-    using Payload = packet::host::v2::gimbal_status::Payload;
-    static constexpr uint16_t kCmdId = packet::host::v2::gimbal_status::kCmdId;
+    // 英雄 0x0503 为单 yaw 版本（14 字节）：只有 yaw_angle，没有 upper_yaw_angle / fold_yaw_angle
+    using Payload = packet::host::v2::hero::gimbal_status::Payload;
+    static constexpr uint16_t kCmdId = packet::host::v2::hero::gimbal_status::kCmdId;
   };
+  // 本兵种为手控底盘，只做辅助瞄准：只发送 AIM（0x0400），不发 NAV（0x0401）
   struct AimTx {
     using Payload = packet::host::v2::tx::aim::Payload;
     static constexpr uint16_t kCmdId = packet::host::v2::tx::aim::kCmdId;
-  };
-  struct NavTx {
-    using Payload = packet::host::v2::tx::nav::Payload;
-    static constexpr uint16_t kCmdId = packet::host::v2::tx::nav::kCmdId;
   };
 };
 
