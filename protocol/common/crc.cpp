@@ -8,7 +8,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "IO/serial/protocol/crc.hpp"
+#include "protocol/common/crc.hpp"
 
 #include <cstdint>
 
@@ -23,6 +23,9 @@
 // 历史 bug：W_CRC_TABLE[47] 曾把 0xD9F5 误抄为 0xD974（只有这一项错），
 // 2026-11 已修正，表内容与下位机固件保持一致。
 // ============================================================================
+namespace info_relay::proto
+{
+
 namespace crc8
 {
 constexpr uint8_t CRC8_INIT = 0xFF;
@@ -131,3 +134,5 @@ void Append_CRC16_Check_Sum(uint8_t * pchMessage, uint32_t dwLength)
 }
 
 }  // namespace crc16
+
+}  // namespace info_relay::proto

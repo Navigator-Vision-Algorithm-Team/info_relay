@@ -13,13 +13,30 @@
 | `src/` | relay 主流程：启动通信链路、装配 iceoryx2 节点、收发转发与节流 |
 | `tools/` | 配置、日志、路径、退出信号、IPC 自检等通用工具 |
 | `IO/inc/IO.hpp` | 通信接口模板：`init` / `open` / `read` / `write` / `close` |
-| `IO/inc/board.hpp` | 通信板：持有 IO 实例，完成分帧、协议解析与状态搬运 |
-| `IO/serial/` | 串口实现与 `protocol/` 下的 CRC、帧结构、读写数据结构 |
-| `IO/can/` | SocketCAN 实现与 `protocol/` 下的 CRC、分片帧、读写数据结构 |
+| `IO/inc/board.hpp` | 通信板：持有 IO 实例与当前兵种的 `robot::Comm`，完成状态搬运与热量门控 |
+| `IO/serial/` | 串口实现（基于 `3rdparty/serial`） |
+| `IO/can/` | SocketCAN 实现与 CAN 分片层（`IO/can/protocol/`） |
+| `protocol/common/` | 与兵种无关的链路层：`crc.hpp`（CRC8/CRC16）、`frame.hpp`（0xA5 分帧器 `proto::Receiver`） |
+| `protocol/referee/` | 裁判系统协议，按年份版本化：`2026/`、`2027/`，`referee.hpp` 按 `INFO_RELAY_REFEREE_YEAR` 选 `referee::current` |
+| `protocol/host/` | 下位机（电控）协议，按年份版本化：`2027/`、`2026/`，`host.hpp` 按 `INFO_RELAY_HOST_YEAR` 选 `host::current`；含上行状态与下行自瞄/导航帧编解码 |
+| `protocol/robot/` | 兵种层：`robot.hpp` 按 `INFO_RELAY_ROBOT` 选兵种 profile；`hero/`、`infantry/`、`sentry/` 各自声明本兵种需要下发哪些帧；`comm.hpp/.cpp` 的 `robot::Comm` 是兵种协议对象（`proto::Protocol`），把分帧结果分给下位机协议与裁判协议 |
 | `msg/relay_msgs.hpp` | 对外 iceoryx2 线格式契约 |
 
 主流程严格按 `init → open → read` 启动通信链路；外部写入的指令经 `write` 发回下位机。
 所有主题对任意有需求的进程开放，不区分导航与自瞄。
+
+### 兵种与协议配置（编译期）
+
+多个兵种共用同一套中继逻辑，但每个兵种的线协议不同，因此「和谁说话」由编译期选项决定：
+
+| CMake 选项 | 取值 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` | 选择 `protocol/robot/<兵种>/profile.hpp` |
+| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` | 选择 `protocol/referee/<年份>/` |
+| `INFO_RELAY_HOST_YEAR` | `2026` / `2027` | `2027` | 选择 `protocol/host/<年份>/` |
+
+新增兵种：在 `protocol/robot/` 下新建子目录与 `profile.hpp`，在 `robot.hpp` 增加分支即可，`src/` 与 `IO/` 不需要改动。
+
 
 ---
 
@@ -28,7 +45,7 @@
 | info_relay 负责 | 外部进程负责 |
 | --- | --- |
 | 打开/关闭通信链路，断链重连 | 相机采集与 YOLO 推理 |
-| 分帧、CRC、按 cmd_id 号段分派、赛季协议解析 | PnP 解算、跟踪滤波、瞄准决策 |
+| 分帧、CRC、按 cmd_id 分派（0x05xx 下位机状态 / 裁判转发帧）、赛季与兵种协议解析 | PnP 解算、跟踪滤波、瞄准决策 |
 | 把解析结果发布到 iceoryx2 | 订阅上行数据、发布下行指令 |
 | 接收外部指令并打包写回下位机 | 录像、图像调试流、开火判据 |
 
@@ -51,6 +68,10 @@
 | `health` | `Health` | 10 Hz | relay → 任意 |
 | `cmd_aim` | `AimCmd` | 外部帧率 | 外部 → relay |
 | `cmd_nav` | `NavCmd` | 外部帧率 | 外部 → relay |
+
+`cmd_aim` / `cmd_nav` 两个订阅主题是否创建由兵种 profile 的 `IR_ROBOT_SENDS_AIM` / `IR_ROBOT_SENDS_NAV` 决定：
+当前三个兵种都声明为 1（均创建）；若某兵种协议不包含对应下行帧，改为 0 后 relay 不再订阅该主题、也不再向下位机写该帧。
+其余五个发布主题与兵种无关，始终存在。
 
 时间基准：所有 `t_ns` 都是本机 `steady_clock` 纳秒计数。同一台机器上可以直接比较，
 **禁止在订阅侧重新打时间戳**，否则插值与延迟统计都会失真。
@@ -85,17 +106,19 @@
 
 | 链路 | 来源 |
 | --- | --- |
-| `serial` | 真实串口设备，线路格式由 `IO/serial/protocol` 定义 |
+| `serial` | 真实串口设备，线路格式由 `protocol/` 定义 |
 | `can` | Linux SocketCAN，8 字节分片重组后交给同一协议解析逻辑 |
 
-**下行帧 ID**（固定协议常量，不通过运行配置修改）：
+**下行帧 ID**（由兵种协议声明，`protocol/host/2027/host_2027.hpp` 定义，不通过运行配置修改）：
 
 | 帧 | cmd_id | data 段 | 说明 |
 | --- | --- | --- | --- |
-| 自瞄控制 | `0x0400` | 9 字节 | `pitch(f32) / yaw(f32) / shoot(u8)` |
-| 导航速度 | `0x0401` | 16 字节 | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)` |
+| 自瞄控制 | `0x0400` | 9 字节 | `pitch(f32) / yaw(f32) / shoot(u8)`，兵种 profile 的 `IR_ROBOT_SENDS_AIM` 控制是否发送 |
+| 导航速度 | `0x0401` | 16 字节 | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)`，兵种 profile 的 `IR_ROBOT_SENDS_NAV` 控制是否发送 |
 
-打包/解包统一由 `IO/serial/protocol/downlink.cpp` 完成；若线缆回环或下位机回显这两帧，`MinipcLink` 会按相同 ID 解包并记录，不会把它们当作上行帧触发状态更新。
+打包/解包由 `protocol/host/2027/host_2027.cpp` 的 `encode_aim` / `encode_nav` / `decode_aim_payload` / `decode_nav_payload` 完成；
+`robot::Comm` 的 `SendAim` / `SendNav` 按兵种开关决定是否编译进来，`IO/board.cpp` 的 `CommBoard::send` 只负责加锁写链路。
+若线缆回环或下位机回显这两帧，`robot::Comm::OnCommand` 会按相同 ID 解包并记录到 `last_aim_downlink` / `last_nav_downlink`，不触发状态更新也不回调 `on_frame`。
 
 **输出**（解析成功才发布）：
 
@@ -122,6 +145,13 @@
 ---
 
 ## 7. 启动与验证
+
+按兵种与年份构建（默认步兵 / 2027 裁判 / 2027 下位机）：
+
+```bash
+cmake -S . -B build -DINFO_RELAY_ROBOT=infantry -DINFO_RELAY_REFEREE_YEAR=2027 -DINFO_RELAY_HOST_YEAR=2027
+cmake --build build --parallel
+```
 
 ```bash
 ./build/info_relay configs/info_relay.yaml

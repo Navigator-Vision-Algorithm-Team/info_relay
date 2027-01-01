@@ -8,16 +8,16 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "IO/serial/protocol/uplink_referee.hpp"
+#include "protocol/referee/2027/referee_2027.hpp"
 
 #include <cstring>
 
 #include "tools/comm_warning.hpp"
 
-namespace referee_comm
+namespace info_relay::referee::v2027
 {
-namespace v2027
-{
+
+using proto::Frame;
 
 template <typename T>
 bool Protocol::Assign(const Frame & frame, T & target, size_t expected)
@@ -87,5 +87,32 @@ uint16_t Protocol::BarrelHeat17mm() const
   return power_heat_data.shooter_17mm_barrel_heat;
 }
 
-}  // namespace v2027
-}  // namespace referee_comm
+
+GameStatus Protocol::GameInfo() const
+{
+  GameStatus out;
+  out.game_type = static_cast<uint8_t>(game_status.game_type);
+  out.game_progress = static_cast<uint8_t>(game_status.game_progress);
+  out.stage_remain_time = game_status.stage_remain_time;
+  out.sync_timestamp = game_status.SyncTimeStamp;
+  return out;
+}
+
+RobotStatus Protocol::RobotInfo() const
+{
+  RobotStatus out;
+  out.robot_id = robot_status.robot_id;
+  out.robot_level = robot_status.robot_level;
+  out.remain_hp = robot_status.current_HP;
+  out.max_hp = robot_status.maximum_HP;
+  out.shooter_cooling_rate = robot_status.shooter_barrel_cooling_value;
+  out.shooter_heat_limit = robot_status.shooter_barrel_heat_limit;
+  out.chassis_power_limit = robot_status.chassis_power_limit;
+  out.bullet_speed_limit = robot_status.bullet_speed_limit;
+  out.mains_power_gimbal = robot_status.power_management_gimbal_output != 0;
+  out.mains_power_chassis = robot_status.power_management_chassis_output != 0;
+  out.mains_power_shooter = robot_status.power_management_shooter_output != 0;
+  return out;
+}
+
+}  // namespace info_relay::referee::v2027

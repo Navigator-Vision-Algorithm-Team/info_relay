@@ -15,6 +15,9 @@
 #include <stdexcept>
 #include <utility>
 
+#include "protocol/host/host.hpp"
+#include "protocol/referee/referee.hpp"
+#include "protocol/robot/robot.hpp"
 #include "tools/config.hpp"
 #include "IO/inc/IO.hpp"
 #include "tools/logger.hpp"
@@ -30,13 +33,6 @@ namespace
  */
 bool IsRedRobotId(uint8_t id) { return id >= 1 && id <= 11; }
 bool IsBlueRobotId(uint8_t id) { return id >= 101 && id <= 111; }
-
-/** @brief 兵种名按当前赛季取，仅用于日志。 */
-const char * RobotRoleName(uint8_t id, uint16_t season)
-{
-  if (season == 2026) return referee_comm::v2026::RobotRoleName(id);
-  return referee_comm::v2027::RobotRoleName(id);
-}
 }  // namespace
 
 CommBoard::CommBoard(io::IO::Ptr io, const RelayConfig & cfg)
@@ -52,7 +48,7 @@ CommBoard::CommBoard(io::IO::Ptr io, const RelayConfig & cfg)
 
   if (!use_referee_system_) game_started_.store(true);
 
-  link_.on_frame = [this](uint16_t cmd_id) { on_frame(cmd_id); };
+  comm_.on_frame = [this](uint16_t cmd_id) { on_frame(cmd_id); };
 
   const auto t0 = std::chrono::steady_clock::time_point(std::chrono::seconds(0));
   data_ahead_ = IMUData{ImuState{}, t0};
@@ -163,41 +159,36 @@ void CommBoard::update_imu_samples()
 
 void CommBoard::send(Command command) const
 {
-  uint8_t frame[sizeof(SendPacket)]{};
-  const size_t size = encode_aim(
-    frame, sizeof(frame), static_cast<float>(command.pitch), static_cast<float>(command.yaw),
-    command.shoot ? 1 : 0);
-  if (size == 0) {
-    logger()->warn("[CommBoard] 自瞄控制帧 0x{:04X} 打包失败", kCmdAimDownlink);
-    return;
-  }
-
+#if IR_ROBOT_SENDS_AIM
   try {
     std::lock_guard<std::mutex> lock(send_mutex_);
-    io_->write(frame, size);
+    if (!comm_.SendAim(*io_, command))
+      logger()->warn("[CommBoard] 自瞄控制帧 0x{:04X} 没有写出去", host::current::kCmdAimDownlink);
   } catch (const std::exception & e) {
-    logger()->warn("[CommBoard] 写下行 0x{:04X} 失败：{}", kCmdAimDownlink, e.what());
+    logger()->warn(
+      "[CommBoard] 写下行 0x{:04X} 失败：{}", host::current::kCmdAimDownlink, e.what());
   }
+#else
+  // 本兵种的通信协议不下发自瞄控制帧
+  (void)command;
+#endif
 }
 
 void CommBoard::send(NavCommand command) const
 {
-  uint8_t frame[sizeof(NavigationPacket)]{};
-  // 导航速度约定：线格式中的 vy 与业务层符号相反，打包前取反。
-  const size_t size = encode_nav(
-    frame, sizeof(frame), static_cast<float>(command.vx), static_cast<float>(-command.vy),
-    static_cast<float>(command.wz), static_cast<float>(command.target_angle));
-  if (size == 0) {
-    logger()->warn("[CommBoard] 导航帧 0x{:04X} 打包失败", kCmdNavDownlink);
-    return;
-  }
-
+#if IR_ROBOT_SENDS_NAV
   try {
     std::lock_guard<std::mutex> lock(send_mutex_);
-    io_->write(frame, size);
+    if (!comm_.SendNav(*io_, command))
+      logger()->warn("[CommBoard] 导航帧 0x{:04X} 没有写出去", host::current::kCmdNavDownlink);
   } catch (const std::exception & e) {
-    logger()->warn("[CommBoard] 写导航指令 0x{:04X} 失败：{}", kCmdNavDownlink, e.what());
+    logger()->warn(
+      "[CommBoard] 写导航指令 0x{:04X} 失败：{}", host::current::kCmdNavDownlink, e.what());
   }
+#else
+  // 本兵种的通信协议不下发导航帧
+  (void)command;
+#endif
 }
 
 GameStatus CommBoard::game_status() const
@@ -239,15 +230,13 @@ bool CommBoard::reset_pending()
 
 void CommBoard::on_frame(uint16_t cmd_id)
 {
-  using namespace referee_comm;
-
   // 先计数：解出一帧就说明链路有数据，relay 据此判断"有没有新样本"，
   // 避免按固定频率重复发布同一帧。
   rx_frame_count_.fetch_add(1, std::memory_order_relaxed);
 
   switch (cmd_id) {
-    case host_comm::HOST_VERSION: {
-      const uint32_t uptime = link_.host.version.uptime_ms;
+    case host::current::HOST_VERSION: {
+      const uint32_t uptime = comm_.host.version.uptime_ms;
       // uptime 回落视为 MCU 重启：视觉侧状态一并复位（等价旧 0x505 的 reset 位）
       if (last_uptime_ms_ != 0 && uptime < last_uptime_ms_) {
         reset_pending_.store(true);
@@ -258,34 +247,34 @@ void CommBoard::on_frame(uint16_t cmd_id)
       last_uptime_ms_ = uptime;
       // 对外观测量：relay 转发 Imu 时要用到上电时间与云台构型
       uptime_ms_.store(uptime, std::memory_order_relaxed);
-      gimbal_type_.store(link_.host.version.gimbal_type, std::memory_order_relaxed);
+      gimbal_type_.store(comm_.host.version.gimbal_type, std::memory_order_relaxed);
 
       if (!config_logged_) {
         config_logged_ = true;
         // packed 结构体的字段不能直接绑定到 fmt 的引用参数，先拷到局部变量
-        const uint8_t version = link_.host.version.host_version;
-        const uint16_t season = link_.host.version.referee_season;
-        const uint8_t robot_type = link_.host.version.robot_type;
-        const uint8_t chassis_type = link_.host.version.chassis_type;
-        const uint8_t gimbal_type = link_.host.version.gimbal_type;
+        const uint8_t version = comm_.host.version.host_version;
+        const uint16_t season = comm_.host.version.referee_season;
+        const uint8_t robot_type = comm_.host.version.robot_type;
+        const uint8_t chassis_type = comm_.host.version.chassis_type;
+        const uint8_t gimbal_type = comm_.host.version.gimbal_type;
         logger()->info(
           "[CommBoard] MCU handshake: host_protocol=v{} referee_season={} robot_type={} "
           "chassis_type={} gimbal_type={}",
           version, season, robot_type, chassis_type, gimbal_type);
-        if (version != host_comm::HOST_PROTOCOL_VERSION) {
+        if (version != host::current::HOST_PROTOCOL_VERSION) {
           logger()->warn(
             "[CommBoard] host 协议版本不一致：固件 {} / 上位机 {}，字段可能错位", version,
-            host_comm::HOST_PROTOCOL_VERSION);
+            host::current::HOST_PROTOCOL_VERSION);
         }
       }
       break;
     }
-    case host_comm::GIMBAL_STATUS:
-      handle_gimbal(link_.host.gimbal);
+    case host::current::GIMBAL_STATUS:
+      handle_gimbal(comm_.host.gimbal);
       break;
-    case host_comm::CHASSIS_STATUS: {
+    case host::current::CHASSIS_STATUS: {
       // 底盘反馈只需原样转发：在锁内拷一份快照，供 relay 主循环线程读取
-      const auto & ch = link_.host.chassis;
+      const auto & ch = comm_.host.chassis;
       std::lock_guard<std::mutex> lock(status_mutex_);
       chassis_feedback_.enabled = ch.chassis_enabled != 0;
       chassis_feedback_.speed_x = ch.speed_x;
@@ -294,32 +283,23 @@ void CommBoard::on_frame(uint16_t cmd_id)
       chassis_feedback_.feedback_angle = ch.feedback_angle;
       break;
     }
-    // 裁判转发帧：以下 cmd_id 两赛季相同，按当前生效赛季取对应解码器的状态。
-    case 0x0001:  // GAME_STATUS
-      if (link_.active_referee_season() == 2026)
-        handle_game_status(link_.referee_2026.game_status);
-      else
-        handle_game_status(link_.referee_2027.game_status);
+    // 裁判转发帧：cmd_id 由当前兵种的通信协议按赛季解码，业务侧只取统一结构
+    case referee::current::GAME_STATUS:
+      handle_game_status(comm_.referee.GameInfo());
       break;
-    case 0x0201:  // ROBOT_STATUS
-      if (link_.active_referee_season() == 2026)
-        handle_robot_status(link_.referee_2026.robot_status);
-      else
-        handle_robot_status(link_.referee_2027.robot_status);
+    case referee::current::ROBOT_STATUS:
+      handle_robot_status(comm_.referee.RobotInfo());
       break;
-    case 0x0202:  // POWER_HEAT_DATA
-      if (link_.active_referee_season() == 2026)
-        handle_power_heat(link_.referee_2026.power_heat_data);
-      else
-        handle_power_heat(link_.referee_2027.power_heat_data);
+    case referee::current::POWER_HEAT_DATA:
+      handle_power_heat(comm_.referee.BarrelHeat17mm());
       break;
     default:
-      // 其余上行/转发帧已经解到 link_ 里，业务侧需要时直接读，不在这里做副作用
+      // 其余上行/转发帧已经解到 comm_.host / comm_.referee 里，业务侧需要时直接读，不在这里做副作用
       break;
   }
 }
 
-void CommBoard::handle_gimbal(const host_comm::host_gimbal_status_t & pkt)
+void CommBoard::handle_gimbal(const host::current::host_gimbal_status_t & pkt)
 {
   // 使能位随姿态流 500Hz 下发，翻转即时送达；relay 原样转发给视觉侧，不做二次裁决
   gimbal_enabled_.store(pkt.gimbal_enable != 0, std::memory_order_relaxed);
@@ -338,7 +318,7 @@ void CommBoard::handle_gimbal(const host_comm::host_gimbal_status_t & pkt)
 
   double upper = imu_yaw;
   double lower = imu_yaw;
-  if (link_.host.version.gimbal_type == 2) {  // gimbal_DoubleYaw
+  if (comm_.host.version.gimbal_type == 2) {  // gimbal_DoubleYaw
     if (imu_on_upper_axis_) {
       upper = imu_yaw;
       lower = imu_yaw - pkt.upper_yaw_angle;
@@ -354,7 +334,7 @@ void CommBoard::handle_gimbal(const host_comm::host_gimbal_status_t & pkt)
   if (!first_imu_received_) {
     first_imu_received_ = true;
     const double joint = pkt.upper_yaw_angle;
-    const uint8_t gimbal_type = link_.host.version.gimbal_type;
+    const uint8_t gimbal_type = comm_.host.version.gimbal_type;
     logger()->info(
       "[CommBoard] First gimbal frame received (gimbal_type={} pitch={:.3f} roll={:.3f} "
       "yaw={:.3f} upper_yaw_angle={:.3f} -> upper={:.3f} lower={:.3f} rad) — unblocking",
@@ -367,14 +347,8 @@ void CommBoard::handle_gimbal(const host_comm::host_gimbal_status_t & pkt)
   imu_queue_.push({ImuState{pitch, roll, upper, lower}, std::chrono::steady_clock::now()});
 }
 
-void CommBoard::handle_game_status(const referee_comm::v2027::game_status_t & pkt)
+void CommBoard::handle_game_status(const GameStatus & gs)
 {
-  GameStatus gs;
-  gs.game_type = static_cast<uint8_t>(pkt.game_type);
-  gs.game_progress = static_cast<uint8_t>(pkt.game_progress);
-  gs.stage_remain_time = pkt.stage_remain_time;
-  gs.sync_timestamp = pkt.SyncTimeStamp;
-
   {
     std::lock_guard<std::mutex> lock(status_mutex_);
     game_status_ = gs;
@@ -394,29 +368,16 @@ void CommBoard::handle_game_status(const referee_comm::v2027::game_status_t & pk
   }
 }
 
-void CommBoard::handle_robot_status(const referee_comm::v2027::robot_status_t & pkt)
+void CommBoard::handle_robot_status(const RobotStatus & rs)
 {
-  RobotStatus rs;
-  rs.robot_id = pkt.robot_id;
-  rs.robot_level = pkt.robot_level;
-  rs.remain_hp = pkt.current_HP;
-  rs.max_hp = pkt.maximum_HP;
-  rs.shooter_cooling_rate = pkt.shooter_barrel_cooling_value;
-  rs.shooter_heat_limit = pkt.shooter_barrel_heat_limit;
-  rs.chassis_power_limit = pkt.chassis_power_limit;
-  rs.bullet_speed_limit = pkt.bullet_speed_limit;
-  rs.mains_power_gimbal = pkt.power_management_gimbal_output != 0;
-  rs.mains_power_chassis = pkt.power_management_chassis_output != 0;
-  rs.mains_power_shooter = pkt.power_management_shooter_output != 0;
-
   bool new_team = false;
   {
     std::lock_guard<std::mutex> lock(status_mutex_);
-    if (robot_id_ != pkt.robot_id) {
-      robot_id_ = pkt.robot_id;
+    if (robot_id_ != rs.robot_id) {
+      robot_id_ = rs.robot_id;
       new_team = true;
     }
-    heat_limit_ = pkt.shooter_barrel_heat_limit;
+    heat_limit_ = rs.shooter_heat_limit;
     robot_status_ = rs;
   }
   robot_status_received_.store(true);
@@ -426,7 +387,7 @@ void CommBoard::handle_robot_status(const referee_comm::v2027::robot_status_t & 
       const bool own_red = IsRedRobotId(robot_id_);
       logger()->info(
         "[CommBoard] 机器人 ID = {}（{}方{}）-> 敌人{}方（enemy_color 配置值仅作兜底）",
-        robot_id_, own_red ? "红" : "蓝", RobotRoleName(robot_id_, link_.active_referee_season()),
+        robot_id_, own_red ? "红" : "蓝", referee::current::RobotRoleName(robot_id_),
         own_red ? "蓝" : "红");
     } else if (robot_id_ != 0) {
       logger()->warn(
@@ -438,91 +399,11 @@ void CommBoard::handle_robot_status(const referee_comm::v2027::robot_status_t & 
   update_heat_gate();
 }
 
-void CommBoard::handle_power_heat(const referee_comm::v2027::power_heat_data_t & pkt)
+void CommBoard::handle_power_heat(uint16_t heat)
 {
   {
     std::lock_guard<std::mutex> lock(status_mutex_);
-    barrel_heat_ = pkt.shooter_17mm_barrel_heat;
-  }
-  update_heat_gate();
-}
-
-/* ===== 2026 赛季：载荷与 2027 的 0x0001/0x0202 同构，0x0201 少一个弹速上限字段 ===== */
-void CommBoard::handle_game_status(const referee_comm::v2026::game_status_t & pkt)
-{
-  GameStatus gs;
-  gs.game_type = static_cast<uint8_t>(pkt.game_type);
-  gs.game_progress = static_cast<uint8_t>(pkt.game_progress);
-  gs.stage_remain_time = pkt.stage_remain_time;
-  gs.sync_timestamp = pkt.SyncTimeStamp;
-
-  {
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    game_status_ = gs;
-  }
-  game_status_received_.store(true);
-
-  if (use_referee_system_) {
-    bool started = gs.game_progress >= static_cast<uint8_t>(game_start_progress_threshold_);
-    bool was_started = game_started_.exchange(started);
-    if (started && !was_started) {
-      logger()->info("[CommBoard] Game started (progress={})", gs.game_progress);
-    } else if (!started && was_started) {
-      logger()->info("[CommBoard] Game ended / returned to pre-game");
-    }
-  }
-}
-
-void CommBoard::handle_robot_status(const referee_comm::v2026::robot_status_t & pkt)
-{
-  RobotStatus rs;
-  rs.robot_id = pkt.robot_id;
-  rs.robot_level = pkt.robot_level;
-  rs.remain_hp = pkt.current_HP;
-  rs.max_hp = pkt.maximum_HP;
-  rs.shooter_cooling_rate = pkt.shooter_barrel_cooling_value;
-  rs.shooter_heat_limit = pkt.shooter_barrel_heat_limit;
-  rs.chassis_power_limit = pkt.chassis_power_limit;
-  // 2026 的 0x0201 没有 bullet_speed_limit 字段，置 0 表示未知。
-  rs.bullet_speed_limit = 0.0f;
-  rs.mains_power_gimbal = pkt.power_management_gimbal_output != 0;
-  rs.mains_power_chassis = pkt.power_management_chassis_output != 0;
-  rs.mains_power_shooter = pkt.power_management_shooter_output != 0;
-
-  bool new_team = false;
-  {
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    if (robot_id_ != pkt.robot_id) {
-      robot_id_ = pkt.robot_id;
-      new_team = true;
-    }
-    heat_limit_ = pkt.shooter_barrel_heat_limit;
-    robot_status_ = rs;
-  }
-  robot_status_received_.store(true);
-
-  if (new_team) {
-    if (IsRedRobotId(robot_id_) || IsBlueRobotId(robot_id_)) {
-      const bool own_red = IsRedRobotId(robot_id_);
-      logger()->info(
-        "[CommBoard] 机器人 ID = {}（{}方{}）-> 敌人{}方（enemy_color 配置值仅作兜底）",
-        robot_id_, own_red ? "红" : "蓝", RobotRoleName(robot_id_, link_.active_referee_season()),
-        own_red ? "蓝" : "红");
-    } else if (robot_id_ != 0) {
-      logger()->warn(
-        "[CommBoard] 收到非法 robot_id={}（应为红 1~11 / 蓝 101~111），敌我颜色继续用配置值",
-        robot_id_);
-    }
-  }
-
-  update_heat_gate();
-}
-
-void CommBoard::handle_power_heat(const referee_comm::v2026::power_heat_data_t & pkt)
-{
-  {
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    barrel_heat_ = pkt.shooter_17mm_barrel_heat;
+    barrel_heat_ = heat;
   }
   update_heat_gate();
 }
@@ -611,7 +492,7 @@ void CommBoard::receiveThread()
 
     if (n > 0) {
       silence_count = 0;
-      // 分帧、CRC 与解包全部在 Receiver 里完成，解出的帧经 link_.on_frame 回调业务处理
+      // 分帧、CRC 与解包全部在 Receiver 里完成，解出的帧经 comm_.on_frame 回调业务处理
       receiver_.Feed(buffer.data(), n);
       continue;
     }

@@ -8,16 +8,16 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "IO/serial/protocol/uplink_referee_2026.hpp"
+#include "protocol/referee/2026/referee_2026.hpp"
 
 #include <cstring>
 
 #include "tools/comm_warning.hpp"
 
-namespace referee_comm
+namespace info_relay::referee::v2026
 {
-namespace v2026
-{
+
+using proto::Frame;
 
 template <typename T>
 bool Protocol::Assign(const Frame & frame, T & target, size_t expected)
@@ -94,5 +94,33 @@ uint16_t Protocol::BulletAllowance17mm() const
   return projectile_allowance.projectile_allowance_17mm;
 }
 
-}  // namespace v2026
-}  // namespace referee_comm
+
+GameStatus Protocol::GameInfo() const
+{
+  GameStatus out;
+  out.game_type = static_cast<uint8_t>(game_status.game_type);
+  out.game_progress = static_cast<uint8_t>(game_status.game_progress);
+  out.stage_remain_time = game_status.stage_remain_time;
+  out.sync_timestamp = game_status.SyncTimeStamp;
+  return out;
+}
+
+RobotStatus Protocol::RobotInfo() const
+{
+  RobotStatus out;
+  out.robot_id = robot_status.robot_id;
+  out.robot_level = robot_status.robot_level;
+  out.remain_hp = robot_status.current_HP;
+  out.max_hp = robot_status.maximum_HP;
+  out.shooter_cooling_rate = robot_status.shooter_barrel_cooling_value;
+  out.shooter_heat_limit = robot_status.shooter_barrel_heat_limit;
+  out.chassis_power_limit = robot_status.chassis_power_limit;
+  // 2026 的 0x0201 没有 bullet_speed_limit 字段，置 0 表示未知
+  out.bullet_speed_limit = 0.0f;
+  out.mains_power_gimbal = robot_status.power_management_gimbal_output != 0;
+  out.mains_power_chassis = robot_status.power_management_chassis_output != 0;
+  out.mains_power_shooter = robot_status.power_management_shooter_output != 0;
+  return out;
+}
+
+}  // namespace info_relay::referee::v2026

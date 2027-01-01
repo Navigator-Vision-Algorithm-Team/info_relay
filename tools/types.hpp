@@ -46,6 +46,31 @@ struct NavCommand
   double target_angle = 0;  // 目标航向角，rad；导航侧当前不发，恒为 0
 };
 
+// 解析后的比赛状态（来自裁判 0x0001，由选中年份的裁判协议逐年搬运）
+struct GameStatus
+{
+  uint8_t game_type = 0;          // 比赛类型
+  uint8_t game_progress = 0;      // 比赛阶段，4 = 比赛中
+  uint16_t stage_remain_time = 0; // 阶段剩余时间，s
+  uint64_t sync_timestamp = 0;    // NTP 同步的 UNIX 时间
+};
+
+// 解析后的机器人状态（来自裁判 0x0201，由选中年份的裁判协议逐年搬运）
+struct RobotStatus
+{
+  uint8_t robot_id = 0;               // 本机器人 ID
+  uint8_t robot_level = 0;            // 机器人等级
+  uint16_t remain_hp = 0;             // 当前血量
+  uint16_t max_hp = 0;                // 血量上限
+  uint16_t shooter_cooling_rate = 0;  // 射击热量每秒冷却值
+  uint16_t shooter_heat_limit = 0;    // 射击热量上限
+  uint16_t chassis_power_limit = 0;   // 底盘功率上限
+  float bullet_speed_limit = 0.0f;    // 射击初速度上限，m/s；2026 年协议没有这个字段，恒为 0
+  bool mains_power_gimbal = false;    // 云台电源口输出
+  bool mains_power_chassis = false;   // 底盘电源口输出
+  bool mains_power_shooter = false;   // 发射机构电源口输出
+};
+
 // 裁判状态快照
 struct RefereeState
 {

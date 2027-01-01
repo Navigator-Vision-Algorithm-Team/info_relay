@@ -22,16 +22,30 @@ main.cpp                 进程入口：配置、日志、退出信号，然后�
 tools/                   通用工具：配置加载、日志、路径、退出信号、IPC 自检
 IO/
   inc/IO.hpp             通信方式接口模板：init / open / read / write / close
-  inc/board.hpp          通信板：持有 IO 实例，完成分帧、协议解析与状态搬运
+  inc/board.hpp          通信板：持有 IO 实例与当前兵种的 robot::Comm，做状态搬运与热量门控
   io_factory.cpp         按配置创建串口或 CAN 实现
   serial/                串口实现（基于 3rdparty/serial）
-    protocol/            串口 CRC、帧结构与读写数据结构体
-  can/                   SocketCAN 实现
-    protocol/            CAN CRC、帧结构与读写数据结构体
+  can/                   SocketCAN 实现与分片层（protocol/）
+protocol/                通信协议分层（与 IO 传输解耦）
+  common/                兵种无关：CRC、0xA5 分帧器（proto::Receiver）
+  referee/               裁判系统协议：2026/、2027/，referee.hpp 按年份选 referee::current
+  host/                  下位机协议：2026/、2027/，host.hpp 按年份选 host::current（上行状态 + 下行编解码）
+  robot/                 兵种层：robot.hpp 选兵种 profile；hero/infantry/sentry；comm.hpp/.cpp 为 robot::Comm
 msg/relay_msgs.hpp       对外 iceoryx2 线格式契约（与视觉/导航侧共用）
 configs/                 运行配置
 docs/                    设计说明
 ```
+
+兵种与线协议在编译期选择（默认步兵 / 2027 裁判 / 2027 下位机）：
+
+| CMake 选项 | 取值 | 默认 |
+| --- | --- | --- |
+| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` |
+| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` |
+| `INFO_RELAY_HOST_YEAR` | `2026` / `2027` | `2027` |
+
+`cmd_aim` / `cmd_nav` 两个订阅主题是否建立由兵种 profile（`protocol/robot/<兵种>/profile.hpp`）的
+`IR_ROBOT_SENDS_AIM` / `IR_ROBOT_SENDS_NAV` 决定；当前三个兵种都为 1。
 
 ## 职责边界
 
@@ -70,6 +84,15 @@ CAN 链路使用 Linux SocketCAN，需在系统中提前配置好网络接口（
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
+
+切换兵种或赛季（改选项后重新 configure 即可，三个选项可任意组合）：
+
+```bash
+cmake -S . -B build -DINFO_RELAY_ROBOT=hero -DINFO_RELAY_REFEREE_YEAR=2027 -DINFO_RELAY_HOST_YEAR=2027
+cmake --build build --parallel
+```
+
+初始化时会打印实际生效的编译期配置，例如 `目标兵种=infantry (ID 3)，裁判协议=2027，下位机协议=2027`。
 
 产物：
 

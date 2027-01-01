@@ -60,23 +60,54 @@ if(TARGET fmt::fmt)
 endif()
 
 # ---------------------------------------------------------------------------
+# 目标配置：这些选项在编译期决定「和哪种下位机/哪个赛季的裁判系统说话」
+# ---------------------------------------------------------------------------
+set(INFO_RELAY_ROBOT "infantry" CACHE STRING "目标兵种：hero / infantry / sentry")
+set_property(CACHE INFO_RELAY_ROBOT PROPERTY STRINGS hero infantry sentry)
+if(INFO_RELAY_ROBOT STREQUAL "hero")
+  set(INFO_RELAY_ROBOT_ID 1)
+elseif(INFO_RELAY_ROBOT STREQUAL "infantry")
+  set(INFO_RELAY_ROBOT_ID 3)
+elseif(INFO_RELAY_ROBOT STREQUAL "sentry")
+  set(INFO_RELAY_ROBOT_ID 7)
+else()
+  message(FATAL_ERROR "[info_relay] INFO_RELAY_ROBOT=${INFO_RELAY_ROBOT} 未知：只支持 hero / infantry / sentry")
+endif()
+
+function(info_relay_validate_year option value)
+  if(NOT value STREQUAL "2026" AND NOT value STREQUAL "2027")
+    message(FATAL_ERROR "[info_relay] ${option}=${value} 未知：只支持 2026 / 2027")
+  endif()
+endfunction()
+
+set(INFO_RELAY_REFEREE_YEAR "2027" CACHE STRING "裁判系统协议年份：2026 / 2027")
+set(INFO_RELAY_HOST_YEAR "2027" CACHE STRING "下位机（Host）协议年份：2026 / 2027")
+info_relay_validate_year(INFO_RELAY_REFEREE_YEAR ${INFO_RELAY_REFEREE_YEAR})
+info_relay_validate_year(INFO_RELAY_HOST_YEAR ${INFO_RELAY_HOST_YEAR})
+
+message(STATUS "[info_relay] 目标兵种=${INFO_RELAY_ROBOT} (ID ${INFO_RELAY_ROBOT_ID})，裁判协议=${INFO_RELAY_REFEREE_YEAR}，下位机协议=${INFO_RELAY_HOST_YEAR}")
+
+# ---------------------------------------------------------------------------
 # relay_io：IO 抽象、serial/can 实现与各自协议
 # ---------------------------------------------------------------------------
 add_library(relay_io OBJECT
     IO/board.cpp
     IO/io_factory.cpp
     IO/serial/serial_io.cpp
-    IO/serial/protocol/crc.cpp
-    IO/serial/protocol/frame.cpp
-    IO/serial/protocol/uplink_host.cpp
-    IO/serial/protocol/uplink_referee.cpp
-    IO/serial/protocol/uplink_referee_2026.cpp
-    IO/serial/protocol/downlink.cpp
-    IO/serial/protocol/dispatch.cpp
     IO/can/can_io.cpp
     IO/can/protocol/crc.cpp
+    protocol/common/crc.cpp
+    protocol/common/frame.cpp
+    protocol/referee/${INFO_RELAY_REFEREE_YEAR}/referee_${INFO_RELAY_REFEREE_YEAR}.cpp
+    protocol/host/2027/host_2027.cpp
+    protocol/robot/comm.cpp
 )
 target_link_libraries(relay_io PUBLIC relay_tools serial)
+target_compile_definitions(relay_io PUBLIC
+    INFO_RELAY_ROBOT=${INFO_RELAY_ROBOT_ID}
+    INFO_RELAY_REFEREE_YEAR=${INFO_RELAY_REFEREE_YEAR}
+    INFO_RELAY_HOST_YEAR=${INFO_RELAY_HOST_YEAR}
+)
 
 # ---------------------------------------------------------------------------
 # info_relay 进程：入口 + src 转发主流程

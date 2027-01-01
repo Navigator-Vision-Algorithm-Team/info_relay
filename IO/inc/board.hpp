@@ -25,9 +25,7 @@
 #include <vector>
 
 #include "tools/types.hpp"
-#include "IO/serial/protocol/downlink.hpp"
-#include "IO/serial/protocol/dispatch.hpp"
-#include "IO/serial/protocol/frame.hpp"
+#include "protocol/robot/comm.hpp"
 #include "tools/config.hpp"
 #include "IO/inc/IO.hpp"
 
@@ -174,13 +172,10 @@ private:
 
   // 解码器每解出一帧回调一次（接收线程内），把载荷搬进本类的业务状态
   void on_frame(uint16_t cmd_id);
-  void handle_gimbal(const host_comm::host_gimbal_status_t & pkt);
-  void handle_game_status(const referee_comm::v2027::game_status_t & pkt);
-  void handle_robot_status(const referee_comm::v2027::robot_status_t & pkt);
-  void handle_power_heat(const referee_comm::v2027::power_heat_data_t & pkt);
-  void handle_game_status(const referee_comm::v2026::game_status_t & pkt);
-  void handle_robot_status(const referee_comm::v2026::robot_status_t & pkt);
-  void handle_power_heat(const referee_comm::v2026::power_heat_data_t & pkt);
+  void handle_gimbal(const host::current::host_gimbal_status_t & pkt);
+  void handle_game_status(const GameStatus & gs);
+  void handle_robot_status(const RobotStatus & rs);
+  void handle_power_heat(uint16_t heat);
   // 热量门限状态机：接近上限锁定开火，回落后解锁（仅在接收线程内调用）
   void update_heat_gate();
 
@@ -189,9 +184,9 @@ private:
   io::IoOptions io_options_;
   BoardSection board_config_;
 
-  // 链路解包：分帧器 + 号段分派（0x05xx 上行 / 0x0001~0x0A06 裁判转发）
-  MinipcLink link_;
-  referee_comm::Receiver receiver_{link_};
+  // 链路解包：分帧器 → 当前兵种的通信对象（按 cmd_id 分给下位机协议 / 裁判协议）
+  robot::Comm comm_;
+  proto::Receiver receiver_{comm_};
 
   std::thread receive_thread_;
   std::atomic<bool> quit_ = false;

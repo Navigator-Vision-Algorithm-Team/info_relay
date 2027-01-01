@@ -8,13 +8,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-#ifndef INFO_RELAY__IO__SERIAL__PROTOCOL__UPLINK_REFEREE_2026_HPP
-#define INFO_RELAY__IO__SERIAL__PROTOCOL__UPLINK_REFEREE_2026_HPP
+#ifndef INFO_RELAY__PROTOCOL__REFEREE__2026__REFEREE_2026_HPP
+#define INFO_RELAY__PROTOCOL__REFEREE__2026__REFEREE_2026_HPP
 
 #include <cstddef>
 #include <cstdint>
 
-#include "IO/serial/protocol/frame.hpp"
+#include "protocol/common/frame.hpp"
+#include "tools/types.hpp"
 
 /*
  * 2026 赛季载荷定义，依据《RoboMaster 2026 机甲大师高校系列赛通信协议 V1.3.0》。
@@ -41,10 +42,10 @@
  * 忽略（计入 UNKNOWN_COMMAND 告警），需要时按同样格式追加 case 即可。
  */
 
-namespace referee_comm
+namespace info_relay::referee::v2026
 {
-namespace v2026
-{
+
+using proto::Frame;
 
 /** @brief 2026 赛季命令码。 */
 enum Cmd : uint16_t
@@ -633,7 +634,7 @@ static_assert(sizeof(radar_opponent_key_t) == 6, "0x0A06 长度应为 6");
  * 未知命令静默忽略，保证新旧固件在同一总线上互不干扰。
  * 并发：OnCommand 在接收线程中调用，跨线程读取状态须由调用方保证一致性。
  */
-class Protocol final : public ::referee_comm::Protocol
+class Protocol final : public proto::Protocol
 {
 public:
   bool OnCommand(const Frame & frame) override;
@@ -658,6 +659,10 @@ public:
   uint16_t BufferEnergy() const;
   /** @brief 17mm 枪口当前热量。 */
   uint16_t BarrelHeat17mm() const;
+
+  // 给 CommBoard 用的年份无关视图：把本年份结构体里 board 关心的字段搬成统一结构。
+  GameStatus GameInfo() const;
+  RobotStatus RobotInfo() const;
   /** @brief 17mm 剩余允许发弹量。 */
   uint16_t BulletAllowance17mm() const;
 
@@ -673,7 +678,6 @@ private:
   bool Assign(const Frame & frame, T & target, size_t expected);
 };
 
-}  // namespace v2026
-}  // namespace referee_comm
+}  // namespace info_relay::referee::v2026
 
-#endif  // INFO_RELAY__IO__SERIAL__PROTOCOL__UPLINK_REFEREE_2026_HPP
+#endif  // INFO_RELAY__PROTOCOL__REFEREE__2026__REFEREE_2026_HPP

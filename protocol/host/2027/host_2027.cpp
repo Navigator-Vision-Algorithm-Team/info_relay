@@ -8,14 +8,65 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "IO/serial/protocol/downlink.hpp"
+#include "protocol/host/2027/host_2027.hpp"
 
 #include <cstring>
 
-#include "IO/serial/protocol/crc.hpp"
+#include "protocol/common/crc.hpp"
+#include "tools/comm_warning.hpp"
 
-namespace info_relay
+namespace info_relay::host::v2027
 {
+
+/* ===== 收：0x0500 ~ 0x0505 ===== */
+
+template <typename T>
+bool Protocol::Assign(const Frame & frame, T & target, size_t expected)
+{
+  if (expected == 0 || expected > sizeof(T)) return false;
+  if (frame.length != expected) {
+    comm_warnings().report(
+      CommWarningKind::LengthMismatch, frame.cmd_id, static_cast<uint32_t>(expected),
+      frame.length, "host_payload");
+    return false;
+  }
+  std::memcpy(&target, frame.data, expected);
+  return true;
+}
+
+bool Protocol::OnCommand(const Frame & frame)
+{
+  if (frame.data == nullptr) return false;
+
+  switch (frame.cmd_id) {
+    case HOST_VERSION: {
+      if (!Assign(frame, version, sizeof(host_version_t))) return false;
+      version_valid_ = true;
+      return true;
+    }
+    case ROBOT_STATUS:
+      return Assign(frame, robot, sizeof(host_robot_status_t));
+    case CHASSIS_STATUS:
+      return Assign(frame, chassis, sizeof(host_chassis_status_t));
+    case GIMBAL_STATUS: {
+      if (!Assign(frame, gimbal, sizeof(host_gimbal_status_t))) return false;
+      gimbal_count_++;
+      return true;
+    }
+    case SHOOT_STATUS:
+      return Assign(frame, shoot, sizeof(host_shoot_status_t));
+    case HOST_LOG:
+      return Assign(frame, log, sizeof(host_log_t));
+    default:
+      // 未知或已废弃命令：静默忽略，不影响字节流同步
+      comm_warnings().report(
+        CommWarningKind::UnknownCommand, frame.cmd_id, 0, frame.length, "host_command");
+      return false;
+  }
+}
+
+/* ===== 发：0x0400 / 0x0401 ===== */
+
 namespace
 {
 
@@ -33,17 +84,17 @@ size_t encode_aim(
   uint8_t * out, size_t capacity, float pitch, float yaw, uint8_t shoot, uint8_t seq)
 {
   SendPacket packet{};
-  packet.header.header = 0xA5;
+  packet.header.header = proto::SOF;
   packet.header.data_length = static_cast<uint16_t>(kAimDataSize);
   packet.header.seq = seq;
   packet.header.cmd_id = kCmdAimDownlink;
-  crc8::Append_CRC8_Check_Sum(
+  proto::crc8::Append_CRC8_Check_Sum(
     reinterpret_cast<uint8_t *>(&packet.header), sizeof(Header) - 2);
 
   packet.pitch = pitch;
   packet.yaw = yaw;
   packet.shoot = shoot;
-  crc16::Append_CRC16_Check_Sum(reinterpret_cast<uint8_t *>(&packet), sizeof(packet));
+  proto::crc16::Append_CRC16_Check_Sum(reinterpret_cast<uint8_t *>(&packet), sizeof(packet));
   return encode_packet(out, capacity, packet);
 }
 
@@ -51,26 +102,26 @@ size_t encode_nav(
   uint8_t * out, size_t capacity, float vx, float vy, float wz, float target_angle, uint8_t seq)
 {
   NavigationPacket packet{};
-  packet.header.header = 0xA5;
+  packet.header.header = proto::SOF;
   packet.header.data_length = static_cast<uint16_t>(kNavDataSize);
   packet.header.seq = seq;
   packet.header.cmd_id = kCmdNavDownlink;
-  crc8::Append_CRC8_Check_Sum(
+  proto::crc8::Append_CRC8_Check_Sum(
     reinterpret_cast<uint8_t *>(&packet.header), sizeof(Header) - 2);
 
   packet.vx = vx;
   packet.vy = vy;
   packet.wz = wz;
   packet.target_angle = target_angle;
-  crc16::Append_CRC16_Check_Sum(reinterpret_cast<uint8_t *>(&packet), sizeof(packet));
+  proto::crc16::Append_CRC16_Check_Sum(reinterpret_cast<uint8_t *>(&packet), sizeof(packet));
   return encode_packet(out, capacity, packet);
 }
 
 bool decode_aim(const uint8_t * data, size_t size, AimFields & out)
 {
   if (data == nullptr || size != sizeof(SendPacket)) return false;
-  if (!crc8::Verify_CRC8_Check_Sum(data, sizeof(Header) - 2)) return false;
-  if (!crc16::Verify_CRC16_Check_Sum(data, static_cast<uint32_t>(size))) return false;
+  if (!proto::crc8::Verify_CRC8_Check_Sum(data, sizeof(Header) - 2)) return false;
+  if (!proto::crc16::Verify_CRC16_Check_Sum(data, static_cast<uint32_t>(size))) return false;
 
   SendPacket packet{};
   std::memcpy(&packet, data, sizeof(packet));
@@ -86,8 +137,8 @@ bool decode_aim(const uint8_t * data, size_t size, AimFields & out)
 bool decode_nav(const uint8_t * data, size_t size, NavFields & out)
 {
   if (data == nullptr || size != sizeof(NavigationPacket)) return false;
-  if (!crc8::Verify_CRC8_Check_Sum(data, sizeof(Header) - 2)) return false;
-  if (!crc16::Verify_CRC16_Check_Sum(data, static_cast<uint32_t>(size))) return false;
+  if (!proto::crc8::Verify_CRC8_Check_Sum(data, sizeof(Header) - 2)) return false;
+  if (!proto::crc16::Verify_CRC16_Check_Sum(data, static_cast<uint32_t>(size))) return false;
 
   NavigationPacket packet{};
   std::memcpy(&packet, data, sizeof(packet));
@@ -122,4 +173,4 @@ bool decode_nav_payload(const uint8_t * data, size_t size, NavFields & out)
   return true;
 }
 
-}  // namespace info_relay
+}  // namespace info_relay::host::v2027
