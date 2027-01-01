@@ -1,0 +1,42 @@
+/*
+ * info_relay - 串口与导航通信中转进程
+ * Copyright (c) 2026 Navigator Vision Team
+ *
+ * 代码来源 / Source: Navigator Vision Team
+ * 仓库 / Repository: https://github.com/skiwal/info_relay
+ * 队徽 / Team logo: assets/logo.jpg
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 本文件由 CMake 的 configure_file 生成（模板：cmake/tool_profile.hpp.in），不要手改。
+ *
+ * 生成时的输入（在 cmake 命令里传 -D 即可换目标）：
+ *   INFO_RELAY_TOOL_ROLE     目标兵种：hero / infantry / sentry（默认跟随 INFO_RELAY_ROBOT）
+ *   INFO_RELAY_TOOL_YEAR     目标年份：2026 / 2027（默认跟随 INFO_RELAY_REFEREE_YEAR）
+ *
+ * 生成结果：目标兵种×年份的清单（@INFO_RELAY_TOOL_ROLE_SLUG@ × @INFO_RELAY_TOOL_YEAR@）。
+ * 工具不再逐包编译任何代码：通用接收引擎（protocol/packet/rx.cpp）取清单里的 Rx 行，
+ * 通用发送引擎（protocol/packet/tx.cpp）取清单里的 Tx 行，收发什么都由这份清单决定。
+ */
+
+#ifndef INFO_RELAY__GENERATED__IR_TOOL_PROFILE_HPP
+#define INFO_RELAY__GENERATED__IR_TOOL_PROFILE_HPP
+
+#include "protocol/registry/role_year.hpp"
+#include "protocol/roles/@INFO_RELAY_TOOL_PROFILE@.hpp"
+
+namespace info_relay::registry::tool
+{
+
+/// 编译时选定的兵种×年份清单
+using Profile = registry::@INFO_RELAY_TOOL_PROFILE_CLASS@;
+
+inline constexpr Role kRole = Profile::kRole;
+inline constexpr Year kYear = Profile::kYear;
+inline constexpr const char * kRoleName = Profile::kName;
+inline constexpr const char * kRoleTitle = Profile::kTitle;
+
+}  // namespace info_relay::registry::tool
+
+#endif  // INFO_RELAY__GENERATED__IR_TOOL_PROFILE_HPP

@@ -19,33 +19,78 @@
 src/                     relay 中转主流程：启动链路、装配 iceoryx2 节点、转发与节流
   relay.cpp/.hpp
 main.cpp                 进程入口：配置、日志、退出信号，然后进入 src/relay
-tools/                   通用工具：配置加载、日志、路径、退出信号、IPC 自检
+tools/                   通用工具：配置加载、日志、路径、退出信号、IPC 自检；
+                         packet_rx_main.cpp / packet_tx_main.cpp 为接收工具 / 发送工具入口
 IO/
   inc/IO.hpp             通信方式接口模板：init / open / read / write / close
-  inc/board.hpp          通信板：持有 IO 实例与当前兵种的 robot::Comm，做状态搬运与热量门控
+  inc/board.hpp          通信板：持有 IO 实例与通用接收引擎 packet::Rx，做状态搬运与热量门控
   io_factory.cpp         按配置创建串口或 CAN 实现
   serial/                串口实现（基于 3rdparty/serial）
   can/                   SocketCAN 实现与分片层（protocol/）
 protocol/                通信协议分层（与 IO 传输解耦）
   common/                兵种无关：CRC、0xA5 分帧器（proto::Receiver）
-  referee/               裁判系统协议：2026/、2027/，referee.hpp 按年份选 referee::current
-  host/                  下位机协议：2026/、2027/，host.hpp 按年份选 host::current（上行状态 + 下行编解码）
-  robot/                 兵种层：robot.hpp 选兵种 profile；hero/infantry/sentry；comm.hpp/.cpp 为 robot::Comm
+  packet/                数据包机制：schema.hpp（字段描述与编译期校验）、
+                         rx.hpp/.cpp（全工程唯一的接收引擎 packet::Rx）、
+                         tx.hpp/.cpp（全工程唯一的发送引擎：编码 / 参数解析 / 用法）、
+                         tx_frame.hpp（发包整帧打包）
+  packets/               数据包 schema，每包一个目录，只写「数据长什么样」：
+    referee/v2026/…      裁判系统 2026 各包（Payload 布局 + kSchema 字段表）
+    referee/v2027/…      裁判系统 2027 各包
+    host/v2/…            下位机 Host v2 各上行状态包
+    host/v2/tx/…         下位机 Host v2 下行指令包（aim / nav）
+  registry/role_year.hpp 兵种×年份清单的公共类型：Role / Year / Direction / RoleYearPacket / FindPacket / HasPacket
+  roles/<兵种>_<年份>.hpp 兵种×年份清单：数据包枚举 + 数据包记录表（命令号 / 方向 / 枚举名 / schema）
+cmake/
+  active_profile.hpp.in  按 INFO_RELAY_ROBOT/REFEREE_YEAR 生成中转进程生效清单（Active）
+  tool_profile.hpp.in    按 INFO_RELAY_TOOL_ROLE/YEAR 生成接收/发送工具目标清单（Profile）
 msg/relay_msgs.hpp       对外 iceoryx2 线格式契约（与视觉/导航侧共用）
 configs/                 运行配置
 docs/                    设计说明
 ```
 
-兵种与线协议在编译期选择（默认步兵 / 2027 裁判 / 2027 下位机）：
+### 数据包：最小收发单位
 
-| CMake 选项 | 取值 | 默认 |
-| --- | --- | --- |
-| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` |
-| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` |
-| `INFO_RELAY_HOST_YEAR` | `2026` / `2027` | `2027` |
+每个数据包 = 一个 schema 目录（`protocol/packets/.../<包名>/schema.hpp`），只写这一个包「数据长什么样」：
 
-`cmd_aim` / `cmd_nav` 两个订阅主题是否建立由兵种 profile（`protocol/robot/<兵种>/profile.hpp`）的
-`IR_ROBOT_SENDS_AIM` / `IR_ROBOT_SENDS_NAV` 决定；当前三个兵种都为 1。
+- `Payload`：线上字节布局（与下位机 / 裁判系统逐字节一致）；
+- `kCmdId` / `kName` / `kSchema`：命令号、名字、数据段长度与字段表
+  （字段名、类型、偏移、位域起始与宽度、显示精度、是否必填）。
+
+收 / 发逻辑不在包目录里写：方向由兵种×年份清单登记（`Rx` = 收，`Tx` = 发），
+而接收与发送逻辑全工程各只有一份通用引擎：
+
+- `protocol/packet/rx.hpp/.cpp` 的 `packet::Rx`：只解析清单里 `Direction::Rx` 的包，按 schema 校验长度、
+  把原始载荷存入该包独立槽位，并按字段表格式化；`get<Payload>` 取回类型化载荷；
+- `protocol/packet/tx.hpp/.cpp`：按清单里 `Direction::Tx` 的包的 schema 组帧（帧头 + 载荷 + CRC16）、
+  解析 `--字段名 值` 命令行参数并校验类型范围、生成用法说明。
+
+哪些包属于哪个「兵种×年份」，统一登记在 `protocol/roles/<兵种>_<年份>.hpp`：
+
+- `enum class <兵种>_<年份>_packets : uint16_t`：该组合全部数据包（枚举值 = 线上命令号），写清单、选包都直接用它；
+- `k<兵种><年份>Packets[]`（`RoleYearPacket`）：每行 = 命令号 + 方向（`Rx`/`Tx`）+ 枚举名 + 该包 schema 指针；
+  写下这一行时，这个包「收还是发、内部长什么样」就被清单记住了；
+- 清单结构体（`Hero2026` / `Infantry2027` 等）：`kRole` / `kYear` / `kName` / `kTitle` / `PacketEnum` /
+  `kPackets` / `kPacketCount`，以及给业务代码用的类型别名（`GameStatusRx` 等）。
+
+`ValidateProfile<Profile>()` 在编译期校验清单：schema 合法、命令号与 schema 一致、同方向无重复。
+没登记进清单的命令号不会进入任何一条收发路径（接收引擎按 `LengthMismatch`/`UnknownCommand` 处理，发送工具直接拒绝）。
+
+当前六个兵种×年份组合（`hero` / `infantry` / `sentry` × `2026` / `2027`）：2026 各登记 16 个 `Rx` 包，
+2027 各登记 15 个 `Rx` 包；三个兵种均登记 2 个 `Tx` 包（`0x0400 AIM` / `0x0401 NAV`）。
+schema 共 27 份：2026 裁判 10、2027 裁判 9、下位机 v2 上行 6、下位机 v2 下行 2。
+
+### 兵种与年份配置（编译期）
+
+| CMake 选项 | 取值 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` | 中转进程 `info_relay` 的目标兵种 |
+| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` | 中转进程的赛季年份（决定收/发包清单） |
+| `INFO_RELAY_TOOL_ROLE` | `hero` / `infantry` / `sentry` | 跟随 `INFO_RELAY_ROBOT` | 接收/发送工具的目标兵种 |
+| `INFO_RELAY_TOOL_YEAR` | `2026` / `2027` | 跟随 `INFO_RELAY_REFEREE_YEAR` | 接收/发送工具的目标年份 |
+
+`cmd_aim` / `cmd_nav` 两个订阅主题是否建立、`CommBoard::send` 的对应发送分支是否编译，由生效清单
+`protocol/roles/<兵种>_<年份>.hpp` 里是否登记了对应 `Tx` 行（`0x0400 AIM` / `0x0401 NAV`）在编译期决定
+（`registry::HasPacket<Active>` + `if constexpr`）；当前三个兵种、两个年份都登记了这两个包。
 
 ## 职责边界
 
@@ -85,21 +130,51 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-切换兵种或赛季（改选项后重新 configure 即可，三个选项可任意组合）：
+切换兵种或年份（改选项后重新 configure 即可，可任意组合）：
 
 ```bash
-cmake -S . -B build -DINFO_RELAY_ROBOT=hero -DINFO_RELAY_REFEREE_YEAR=2027 -DINFO_RELAY_HOST_YEAR=2027
+cmake -S . -B build -DINFO_RELAY_ROBOT=hero -DINFO_RELAY_REFEREE_YEAR=2027
 cmake --build build --parallel
 ```
 
-初始化时会打印实际生效的编译期配置，例如 `目标兵种=infantry (ID 3)，裁判协议=2027，下位机协议=2027`。
+CMake configure 时会打印实际生效的编译期配置，例如 `[info_relay] 中转进程：infantry_2027（3 号兵种），清单由通用 rx/tx 引擎按 protocol/roles/infantry_2027.hpp 解释`。
 
 产物：
 
 | 路径 | 说明 |
 | --- | --- |
 | `build/info_relay` | 中转进程 |
+| `build/ir_packet_rx` | 接收工具：按目标兵种×年份×包清单编译的接收可执行代码 |
+| `build/ir_packet_tx` | 发送工具：按目标兵种×年份×包清单编译的发送可执行代码 |
 | `build/ipc_selftest` | 依赖与共享内存自检 |
+
+## 接收工具 / 发送工具
+
+`ir_packet_rx`（接收工具）与 `ir_packet_tx`（发送工具）是「按兵种×年份编译出的可执行收发代码」：
+给 `INFO_RELAY_TOOL_ROLE` / `INFO_RELAY_TOOL_YEAR` 指定目标，重新 configure + build，即可得到该组合专用的
+接收 / 发送可执行文件。接收工具只把该清单里登记为 `Rx` 的包编进解析表，发送工具只把登记为 `Tx` 的包编进参数表
+（默认与中转进程同一目标：`infantry × 2027`）。
+
+```bash
+./build/ir_packet_rx --list                  # 列出本可执行文件编入的 Rx 数据包
+./build/ir_packet_rx --device /dev/ttyUSB0   # 监听串口，逐帧打印解出的包；Ctrl-C 或 --count N 退出并打印统计
+
+./build/ir_packet_tx --list                  # 列出本可执行文件编入的 Tx 数据包及每个包的参数用法
+./build/ir_packet_tx --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1   # 不给 --device：只编码，打印载荷与 HEX
+./build/ir_packet_tx --device /dev/ttyUSB0 --packet NAV --vx 1.5 --vy 0.5 --wz 0.3 --target-angle 1.0
+```
+
+`ir_packet_tx --packet` 接受该兵种×年份清单里的包名（与清单 `PacketEnum` 的枚举名一致，大小写不敏感）或命令号
+（如 `0x0400`），但只能选该清单登记为 `Tx` 的包；选了未登记的包会直接报错并列出可用包。
+
+切换工具目标兵种×年份（示例：英雄 × 2026，清单里 16 个 Rx 自动成为接收工具的全部可解析包，2 个 Tx 成为发送工具的全部可发帧）：
+
+```bash
+cmake -S . -B build_tool_hero2026 -DINFO_RELAY_TOOL_ROLE=hero -DINFO_RELAY_TOOL_YEAR=2026
+cmake --build build_tool_hero2026 --parallel
+./build_tool_hero2026/ir_packet_rx --list     # 16 个 Rx 包（含 0x0203 ROBOT_POS）
+./build_tool_hero2026/ir_packet_tx --list     # 2 个 Tx 包（0x0400 AIM / 0x0401 NAV）
+```
 
 ## 运行
 

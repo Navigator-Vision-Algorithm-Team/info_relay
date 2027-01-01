@@ -11,32 +11,83 @@
 | --- | --- |
 | `main.cpp` | 配置加载、日志初始化、退出信号，然后进入 `src/relay` |
 | `src/` | relay 主流程：启动通信链路、装配 iceoryx2 节点、收发转发与节流 |
-| `tools/` | 配置、日志、路径、退出信号、IPC 自检等通用工具 |
+| `tools/` | 配置、日志、路径、退出信号、IPC 自检等通用工具；`packet_rx_main.cpp` / `packet_tx_main.cpp` 是接收工具 / 发送工具的入口 |
 | `IO/inc/IO.hpp` | 通信接口模板：`init` / `open` / `read` / `write` / `close` |
-| `IO/inc/board.hpp` | 通信板：持有 IO 实例与当前兵种的 `robot::Comm`，完成状态搬运与热量门控 |
+| `IO/inc/board.hpp` | 通信板：持有 IO 实例与 `packet::Rx`（通用接收引擎，按当前兵种×年份清单的 Rx 行收包），完成状态搬运与热量门控 |
 | `IO/serial/` | 串口实现（基于 `3rdparty/serial`） |
 | `IO/can/` | SocketCAN 实现与 CAN 分片层（`IO/can/protocol/`） |
 | `protocol/common/` | 与兵种无关的链路层：`crc.hpp`（CRC8/CRC16）、`frame.hpp`（0xA5 分帧器 `proto::Receiver`） |
-| `protocol/referee/` | 裁判系统协议，按年份版本化：`2026/`、`2027/`，`referee.hpp` 按 `INFO_RELAY_REFEREE_YEAR` 选 `referee::current` |
-| `protocol/host/` | 下位机（电控）协议，按年份版本化：`2027/`、`2026/`，`host.hpp` 按 `INFO_RELAY_HOST_YEAR` 选 `host::current`；含上行状态与下行自瞄/导航帧编解码 |
-| `protocol/robot/` | 兵种层：`robot.hpp` 按 `INFO_RELAY_ROBOT` 选兵种 profile；`hero/`、`infantry/`、`sentry/` 各自声明本兵种需要下发哪些帧；`comm.hpp/.cpp` 的 `robot::Comm` 是兵种协议对象（`proto::Protocol`），把分帧结果分给下位机协议与裁判协议 |
+| `protocol/packet/` | 数据包机制：`schema.hpp`（字段类型 `FieldType`、字段描述 `FieldDesc`、`PacketSchema`、`ValidateSchema`）、`rx.hpp/.cpp`（全工程唯一的接收引擎 `packet::Rx`）、`tx.hpp/.cpp`（全工程唯一的发送引擎：`EncodeFrame` / `ParseArgs` / `ArgUsage` / `FormatPayload`）、`tx_frame.hpp`（发包整帧头 + CRC16） |
+| `protocol/packets/` | 数据包 schema（每包一个目录，只写「数据长什么样」）：`referee/v2026/…`（10 个）、`referee/v2027/…`（9 个）裁判包；`host/v2/…`（6 个）下位机 Host v2 上行状态包；`host/v2/tx/…`（2 个，`aim` / `nav`）下位机下行指令包 |
+| `protocol/registry/role_year.hpp` | 兵种×年份清单公共类型：`Role`（兵种）、`Year`（赛季年份）、`Direction`（Rx/Tx/Both）、`RoleYearPacket`、`FindPacket` / `HasPacket`、`ValidateProfile` |
+| `protocol/roles/<兵种>_<年份>.hpp` | 兵种×年份清单：数据包枚举 + `RoleYearPacket` 记录表（当前 `hero`/`infantry`/`sentry` × `2026`/`2027` 共六个） |
+| `cmake/` | `active_profile.hpp.in`（生成中转进程生效清单 `Active`）、`tool_profile.hpp.in`（生成接收/发送工具目标清单 `Profile`） |
 | `msg/relay_msgs.hpp` | 对外 iceoryx2 线格式契约 |
 
 主流程严格按 `init → open → read` 启动通信链路；外部写入的指令经 `write` 发回下位机。
 所有主题对任意有需求的进程开放，不区分导航与自瞄。
 
-### 兵种与协议配置（编译期）
+### 1.1 数据包：最小收发单位
 
-多个兵种共用同一套中继逻辑，但每个兵种的线协议不同，因此「和谁说话」由编译期选项决定：
+**数据包 = schema（数据长什么样）+ 清单登记（谁收谁发）**，收发逻辑全工程共用引擎，不再逐包写代码：
+
+```text
+protocol/packets/<来源>/<年份>/<包名>/schema.hpp
+  Payload      线上字节布局（与下位机 / 裁判系统逐字节一致）
+  kCmdId       线上命令号
+  kName        包名
+  kSchema      PacketSchema：数据段长度 + FieldDesc 字段表
+               （字段名 / FieldType / 偏移 / Bits 的位偏移与位宽 / Text 长度 / F32 精度 / 是否必填）
+```
+
+- 收 / 发方向不在包目录里写死，而是登记在 `protocol/roles/<兵种>_<年份>.hpp` 清单里：
+  `Rx` = 下位机→上位机（收），`Tx` = 上位机→下位机（发）。同一个 `schema.hpp` 既可以被某个清单登记为 Rx，
+  也可以被另一个清单登记为 Tx；该收就登记 Rx，该发就登记 Tx。
+- `packet::Rx`（`protocol/packet/rx.hpp/.cpp`）：全工程唯一的接收引擎。构造时接收「兵种×年份清单」，
+  只用其中 `Direction::Rx` 的行建立槽位；每收到一帧按 `cmd_id` 查清单 → 校验长度与 `schema.payload_size`
+  → 把原始载荷存入该包独立槽位（`valid`、`count++`）→ 格式化时按 `kSchema` 字段表逐字段解释（接收工具与
+  relay 的 `on_frame` 都走这里）；未登记的 `cmd_id` 记 `UnknownCommand`，长度不符记 `LengthMismatch`。
+  `get<Payload>(cmd_id)` 按 schema 长度取出类型化载荷；未收到过的包为零值槽位。
+- 通用发送引擎（`protocol/packet/tx.hpp/.cpp`）：`EncodeFrame(schema, ...)` 按 schema 的 `cmd_id` 与
+  `payload_size` 组整帧（帧头 + 载荷 + CRC16，见 `tx_frame.hpp`）；`ParseArgs` 按 `kSchema` 字段表解析
+  `--字段名 值` 并做类型 / 范围 / 位域 / 文本截断校验；`ArgUsage` 生成用法；`FormatPayload` 生成预览文本。
+- 兵种×年份清单（`protocol/roles/<兵种>_<年份>.hpp`）：
+  - `enum class <兵种>_<年份>_packets : uint16_t`：该组合全部数据包，枚举值 = 线上命令号（如 `GAME_STATUS = 0x0001`、`AIM = 0x0400`）；
+  - `k<兵种><年份>Packets[]`（`RoleYearPacket`）：每行 = 命令号 + 方向（`Rx`/`Tx`）+ 枚举名 + 该包 `schema` 指针；
+    写下这一行时该包的「收发方向 + 内部字段布局」就被清单记住，后续创建接收 / 发送直接用这个枚举和记录表；
+  - 清单结构体（如 `Infantry2027`）：`kRole` / `kYear` / `kName` / `kTitle` / `PacketEnum` / `kPackets` /
+    `kPacketCount`，以及给业务层用的别名（`GameStatusRx`、`RobotStatusRx`、`PowerHeatRx`、`HostVersionRx`、
+    `ChassisStatusRx`、`GimbalStatusRx`、`AimTx`、`NavTx`）。
+  - `ValidateProfile<Profile>()` 为 `static_assert` 编译期校验：schema 合法、行命令号与 schema 一致、方向合法、同方向无重复。
+- 当前六个组合：2026 各 16 个 Rx（比 2027 多 `ROBOT_POS` 0x0203）+ 2 个 Tx；2027 各 15 个 Rx + 2 个 Tx；
+  Tx 均为 `AIM 0x0400`、`NAV 0x0401`。schema 共 27 份（10 + 9 + 6 + 2）。
+- 新增数据包：在 `protocol/packets/.../<包名>/schema.hpp` 写一份 schema，再到目标兵种×年份清单里加枚举值、
+  加一行记录（方向 + schema 指针）；不需要写任何收 / 发代码，也不改 `protocol/packet/rx.cpp`、`tx.cpp`。
+  若要暴露给业务层，在清单结构体里加别名并在 `IO/board.cpp` 处理即可。
+
+### 1.2 兵种与年份配置（编译期）
 
 | CMake 选项 | 取值 | 默认 | 作用 |
 | --- | --- | --- | --- |
-| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` | 选择 `protocol/robot/<兵种>/profile.hpp` |
-| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` | 选择 `protocol/referee/<年份>/` |
-| `INFO_RELAY_HOST_YEAR` | `2026` / `2027` | `2027` | 选择 `protocol/host/<年份>/` |
+| `INFO_RELAY_ROBOT` | `hero` / `infantry` / `sentry` | `infantry` | 中转进程 `info_relay` 的目标兵种（选 `protocol/roles/<兵种>_<年份>.hpp`） |
+| `INFO_RELAY_REFEREE_YEAR` | `2026` / `2027` | `2027` | 中转进程的赛季年份（决定实际编译进进程的收发清单） |
+| `INFO_RELAY_TOOL_ROLE` | `hero` / `infantry` / `sentry` | 跟随 `INFO_RELAY_ROBOT` | 接收 / 发送工具的目标兵种 |
+| `INFO_RELAY_TOOL_YEAR` | `2026` / `2027` | 跟随 `INFO_RELAY_REFEREE_YEAR` | 接收 / 发送工具的目标年份 |
 
-新增兵种：在 `protocol/robot/` 下新建子目录与 `profile.hpp`，在 `robot.hpp` 增加分支即可，`src/` 与 `IO/` 不需要改动。
+CMake 在 configure 阶段解析兵种与年份，生成 `build/generated/active_profile.hpp`（`registry::Active = 目标清单`）与
+`build/generated/tool_profile.hpp`（`registry::tool::Profile = 工具目标清单`）。工具可以选择与中转进程不同的兵种与年份。
 
+**编译期裁剪（按包生效）**：
+
+- 接收侧：`packet::Rx` 按清单只建 `Rx` 行的槽位、只解析 `Rx` 行；`packet::Rx` 是运行时按清单查表，
+  但清单一经编译固定，未登记的 `cmd_id` 不进入任何解析路径，只记 `UnknownCommand`。
+- 发送侧：`CommBoard::send(Command)` / `send(NavCommand)` 用 `if constexpr (kAimRow != nullptr)` /
+  `if constexpr (kNavRow != nullptr)`（`registry::FindPacket<Active>(cmd, Direction::Tx)`）决定是否编译该分支；
+  `src/relay.cpp` 用 `if constexpr (registry::HasPacket<Active>(0x0400/0x0401, Direction::Tx))` 决定是否创建
+  `cmd_aim` / `cmd_nav` 订阅与轮询路径。清单没登记该 Tx 行，对应发送代码根本不会编进 `info_relay`。
+- 工具侧：`ir_packet_rx` 只枚举行清单的 `Rx` 行、`ir_packet_tx` 只枚举 `Tx` 行，`--list`、参数检查与可发帧集合都来自目标清单。
+
+新增兵种×年份组合：在 `protocol/roles/` 新增一份清单（写明枚举 + 记录表 + 结构体）并在 `CMakeLists.txt` 的角色 / 年份校验处支持即可。
 
 ---
 
@@ -45,7 +96,7 @@
 | info_relay 负责 | 外部进程负责 |
 | --- | --- |
 | 打开/关闭通信链路，断链重连 | 相机采集与 YOLO 推理 |
-| 分帧、CRC、按 cmd_id 分派（0x05xx 下位机状态 / 裁判转发帧）、赛季与兵种协议解析 | PnP 解算、跟踪滤波、瞄准决策 |
+| 分帧、CRC、按兵种×年份清单的 schema 解析 / 编码数据包 | PnP 解算、跟踪滤波、瞄准决策 |
 | 把解析结果发布到 iceoryx2 | 订阅上行数据、发布下行指令 |
 | 接收外部指令并打包写回下位机 | 录像、图像调试流、开火判据 |
 
@@ -69,9 +120,10 @@
 | `cmd_aim` | `AimCmd` | 外部帧率 | 外部 → relay |
 | `cmd_nav` | `NavCmd` | 外部帧率 | 外部 → relay |
 
-`cmd_aim` / `cmd_nav` 两个订阅主题是否创建由兵种 profile 的 `IR_ROBOT_SENDS_AIM` / `IR_ROBOT_SENDS_NAV` 决定：
-当前三个兵种都声明为 1（均创建）；若某兵种协议不包含对应下行帧，改为 0 后 relay 不再订阅该主题、也不再向下位机写该帧。
-其余五个发布主题与兵种无关，始终存在。
+`cmd_aim` / `cmd_nav` 两个订阅主题是否创建，由生效清单 `protocol/roles/<兵种>_<年份>.hpp` 是否登记了
+对应 Tx 行（`0x0400 AIM` / `0x0401 NAV`）在编译期决定（`registry::HasPacket<Active>` + `if constexpr`）：
+当前三个兵种、两个年份都登记了这两个包；若某兵种×年份清单不包含对应 Tx 行，relay 不再编译订阅分支、
+也不再向下位机写该帧。其余五个发布主题与兵种无关，始终存在。
 
 时间基准：所有 `t_ns` 都是本机 `steady_clock` 纳秒计数。同一台机器上可以直接比较，
 **禁止在订阅侧重新打时间戳**，否则插值与延迟统计都会失真。
@@ -109,16 +161,20 @@
 | `serial` | 真实串口设备，线路格式由 `protocol/` 定义 |
 | `can` | Linux SocketCAN，8 字节分片重组后交给同一协议解析逻辑 |
 
-**下行帧 ID**（由兵种协议声明，`protocol/host/2027/host_2027.hpp` 定义，不通过运行配置修改）：
+**下行帧 ID**（由各兵种×年份清单的 Tx 行登记，不通过运行配置修改）：
 
-| 帧 | cmd_id | data 段 | 说明 |
-| --- | --- | --- | --- |
-| 自瞄控制 | `0x0400` | 9 字节 | `pitch(f32) / yaw(f32) / shoot(u8)`，兵种 profile 的 `IR_ROBOT_SENDS_AIM` 控制是否发送 |
-| 导航速度 | `0x0401` | 16 字节 | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)`，兵种 profile 的 `IR_ROBOT_SENDS_NAV` 控制是否发送 |
+| 帧 | cmd_id | data 段 | schema | 说明 |
+| --- | --- | --- | --- | --- |
+| 自瞄控制 | `0x0400` | 9 字节 | `protocol/packets/host/v2/tx/aim/schema.hpp` | `pitch(f32) / yaw(f32) / shoot(u8)` |
+| 导航速度 | `0x0401` | 16 字节 | `protocol/packets/host/v2/tx/nav/schema.hpp` | `vx(f32) / vy(f32) / wz(f32) / target_angle(f32)` |
 
-打包/解包由 `protocol/host/2027/host_2027.cpp` 的 `encode_aim` / `encode_nav` / `decode_aim_payload` / `decode_nav_payload` 完成；
-`robot::Comm` 的 `SendAim` / `SendNav` 按兵种开关决定是否编译进来，`IO/board.cpp` 的 `CommBoard::send` 只负责加锁写链路。
-若线缆回环或下位机回显这两帧，`robot::Comm::OnCommand` 会按相同 ID 解包并记录到 `last_aim_downlink` / `last_nav_downlink`，不触发状态更新也不回调 `on_frame`。
+编码由通用发送引擎的 `EncodeFrame(schema, ...)` 完成（帧头 + schema 长度载荷 + CRC16，见 `protocol/packet/tx_frame.hpp`）；
+`IO/board.cpp` 的 `CommBoard::send` 用 `constexpr const RoleYearPacket * row = registry::FindPacket<Active>(0x0400/0x0401, Direction::Tx)`
+配合 `if constexpr (row != nullptr)` 在编译期判断该组合是否登记了对应 Tx 行：登记了才编译组帧与加锁写链路，没登记则不编译、不发送。
+若线缆回环或下位机回显这两帧，命令号不在清单的 Rx 行里，会按 `UnknownCommand` 告警忽略。
+
+**接收**：`packet::Rx`（通用接收引擎）按清单只解析 Rx 行，把每个包的原始载荷写入独立槽位；`IO/board.cpp` 在各状态包回调时
+通过 `rx_.get<Payload>(cmd_id)` 消费对应槽位并更新业务状态。
 
 **输出**（解析成功才发布）：
 
@@ -146,10 +202,10 @@
 
 ## 7. 启动与验证
 
-按兵种与年份构建（默认步兵 / 2027 裁判 / 2027 下位机）：
+按兵种与年份构建（默认步兵 / 2027）：
 
 ```bash
-cmake -S . -B build -DINFO_RELAY_ROBOT=infantry -DINFO_RELAY_REFEREE_YEAR=2027 -DINFO_RELAY_HOST_YEAR=2027
+cmake -S . -B build -DINFO_RELAY_ROBOT=infantry -DINFO_RELAY_REFEREE_YEAR=2027
 cmake --build build --parallel
 ```
 
@@ -164,6 +220,34 @@ cmake --build build --parallel
 [RelayClient] 已连接主题前缀 rm_vision
 [RelayClient] 收到首个 IMU 样本，链路建立
 ```
+
+### 接收工具与发送工具
+
+两个工具与中转进程同源，但按 `INFO_RELAY_TOOL_ROLE` / `INFO_RELAY_TOOL_YEAR` 独立编译：
+输入目标兵种 + 目标年份，configure + build 就得到「该组合专用」的接收可执行文件与发送可执行文件。
+接收工具只把目标清单里登记为 `Rx` 的包编入解析表（`--list`、统计、可解析帧集合都只反映这些包），
+发送工具只把登记为 `Tx` 的包编入参数表（`--list`、`--packet` 可选项、参数校验都只反映这些包）。
+
+```bash
+./build/ir_packet_rx --list
+./build/ir_packet_rx --device /dev/ttyUSB0 --count 2   # 解出 2 帧后退出并打印统计
+./build/ir_packet_tx --list
+./build/ir_packet_tx --packet AIM --pitch 0.1 --yaw 0.2 --shoot 1
+# 帧 0x0400 AIM seq=0 长度 18 字节，HEX: A5 09 00 00 4D 00 04 CD CC CC 3D CD CC 4C 3E 01 C2 50
+./build/ir_packet_tx --device /dev/ttyUSB0 --packet NAV --vx 1.5 --vy 0.5 --wz 0.3 --target-angle 1.0
+```
+
+换目标兵种×年份（例如英雄 × 2026）：
+
+```bash
+cmake -S . -B build_hero2026 -DINFO_RELAY_TOOL_ROLE=hero -DINFO_RELAY_TOOL_YEAR=2026
+cmake --build build_hero2026 --parallel
+./build_hero2026/ir_packet_rx --list     # 16 个 Rx 包（含 0x0203 ROBOT_POS）
+./build_hero2026/ir_packet_tx --list     # 2 个 Tx 包（0x0400 AIM / 0x0401 NAV）
+```
+
+验证方式：两种工具的 `--list` 会打印实际编入的兵种、年份、Rx/Tx 包清单；发送工具不给 `--device` 时只编码并打印
+`载荷` 与 `HEX`；接收工具可通过 pty / 串口喂帧验证逐包解码与统计。六个兵种×年份组合均已 configure + build 验证。
 
 ---
 

@@ -24,10 +24,11 @@
 #include <utility>
 #include <vector>
 
+#include "protocol/packet/rx.hpp"
 #include "tools/types.hpp"
-#include "protocol/robot/comm.hpp"
 #include "tools/config.hpp"
 #include "IO/inc/IO.hpp"
+#include "active_profile.hpp"  // build/generated：把 registry::Active 指向本兵种×年份清单
 
 namespace info_relay
 {
@@ -55,6 +56,7 @@ public:
   // 双yaw 平台请改用 imu_state_at()，因为大yaw 只有 yaw、pitch/roll 属于小yaw。
   Eigen::Quaterniond imu_at(std::chrono::steady_clock::time_point timestamp);
 
+  // 发：通用发送引擎按本兵种×年份清单里的 Tx 行编码；清单里没登记为 Tx 的包不会生成发送路径
   void send(Command command) const;
   void send(NavCommand command) const;
 
@@ -117,6 +119,10 @@ public:
   bool autoaim_enabled() const { return autoaim_enabled_.load(); }
 
 private:
+  // 本兵种×年份的接收包清单；通用接收引擎按清单里的 Rx 行维护槽位，没收到时读出零值
+  using Active = registry::Active;
+  using PacketRx = packet::Rx;
+
   struct IMUData
   {
     ImuState state;  // 四个原始角度，按时间戳插值后再复合出各坐标系姿态
@@ -172,7 +178,7 @@ private:
 
   // 解码器每解出一帧回调一次（接收线程内），把载荷搬进本类的业务状态
   void on_frame(uint16_t cmd_id);
-  void handle_gimbal(const host::current::host_gimbal_status_t & pkt);
+  void handle_gimbal(const Active::GimbalStatusRx::Payload & pkt);
   void handle_game_status(const GameStatus & gs);
   void handle_robot_status(const RobotStatus & rs);
   void handle_power_heat(uint16_t heat);
@@ -184,14 +190,18 @@ private:
   io::IoOptions io_options_;
   BoardSection board_config_;
 
-  // 链路解包：分帧器 → 当前兵种的通信对象（按 cmd_id 分给下位机协议 / 裁判协议）
-  robot::Comm comm_;
-  proto::Receiver receiver_{comm_};
+  // 链路解包：分帧器 → 通用接收引擎（按本兵种×年份清单的 Rx 行用 schema 解码）
+  PacketRx rx_;
+  proto::Receiver receiver_{rx_};
 
   std::thread receive_thread_;
   std::atomic<bool> quit_ = false;
   mutable std::mutex send_mutex_;
   mutable std::mutex status_mutex_;
+
+  // 发包序号（每个独立发送包各自递增）
+  mutable uint8_t aim_seq_ = 0;
+  mutable uint8_t nav_seq_ = 0;
 
   ImuRing imu_queue_;
   IMUData data_ahead_;

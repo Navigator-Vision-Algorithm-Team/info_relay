@@ -25,12 +25,12 @@
  * len 是 data 段的字节数（不算 cmd_id 和两段校验）；CRC8 只算帧头前 4 字节，
  * CRC16 算从 SOF 到 data 结尾的全部字节。一帧归谁由 cmd_id 决定：
  *
- *   0x0001 ~ 0x0A06  裁判系统帧，下位机转发上来，按年份在 protocol/referee/ 下解析
- *   0x0400 / 0x0401  上位机发给下位机的指令，按年份在 protocol/host/ 下打包
- *   0x0500 ~ 0x0505  下位机发给上位机的状态帧，按年份在 protocol/host/ 下解析
+ *   0x0001 ~ 0x0A06  裁判系统帧，下位机转发上来，schema 在 protocol/packets/referee/<年份>/<包名>/
+ *   0x0400 / 0x0401  上位机发给下位机的指令，schema 在 protocol/packets/host/v2/tx/<包名>/
+ *   0x0500 ~ 0x0505  下位机发给上位机的状态帧，schema 在 protocol/packets/host/v2/<包名>/
  *
- * 本文件只做分帧和校验，不关心 cmd_id 的含义；通过校验的帧交给当前兵种的
- * Comm（protocol/robot/comm.hpp）去分派。
+ * 本文件只做分帧和校验，不关心 cmd_id 的含义；通过校验的帧交给唯一的通用接收引擎
+ * packet::Rx（protocol/packet/rx.hpp），由它按当前兵种×年份清单里的 Rx 行用 schema 解码。
  */
 
 namespace info_relay::proto

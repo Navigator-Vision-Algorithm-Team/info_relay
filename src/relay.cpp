@@ -23,6 +23,8 @@
 #include "src/relay.hpp"
 
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <cstdlib>
 #include <thread>
 #include <utility>
@@ -31,7 +33,7 @@
 #include "IO/inc/IO.hpp"
 #include "IO/inc/board.hpp"
 #include "msg/relay_msgs.hpp"
-#include "protocol/robot/robot.hpp"
+#include "active_profile.hpp"
 #include "tools/comm_warning.hpp"
 #include "tools/logger.hpp"
 
@@ -166,30 +168,99 @@ int run(const RelayConfig & cfg, const std::function<bool()> & should_exit)
   auto hl_pub_exp = hl_service.publisher_builder().create();
   auto & hl_pub = unwrap_init(hl_pub_exp, "创建 health 发布者");
 
-  // —— 订阅侧：外部进程下发的瞄准与速度指令（只有本兵种协议定义的才建） ——
-#if IR_ROBOT_SENDS_AIM
-  auto aim_name =
-    service_name(prefix, msg::kTopicCmdAim);
-  auto aim_service_exp =
-    node.service_builder(aim_name).publish_subscribe<msg::AimCmd>().open_or_create();
-  auto & aim_service = unwrap_init(aim_service_exp, "创建 cmd_aim 服务");
-  auto aim_sub_exp = aim_service.subscriber_builder().create();
-  auto & aim_sub = unwrap_init(aim_sub_exp, "创建 cmd_aim 订阅者");
-#endif
-
-#if IR_ROBOT_SENDS_NAV
-  auto nav_name =
-    service_name(prefix, msg::kTopicCmdNav);
-  auto nav_service_exp =
-    node.service_builder(nav_name).publish_subscribe<msg::NavCmd>().open_or_create();
-  auto & nav_service = unwrap_init(nav_service_exp, "创建 cmd_nav 服务");
-  auto nav_sub_exp = nav_service.subscriber_builder().create();
-  auto & nav_sub = unwrap_init(nav_sub_exp, "创建 cmd_nav 订阅者");
-#endif
+  // —— 订阅侧：外部进程下发的瞄准与速度指令（只有清单里登记为 Tx 的才建订阅和发送路径）——
+  uint64_t tx_commands = 0;      // 已写串口的下行指令数
+  uint16_t last_latency_us = 0;  // 最近一帧 AimCmd 从视觉发出到写入串口的耗时
+  std::function<void(int64_t)> poll_aim;
+  std::function<void(int64_t)> poll_nav;
+  if constexpr (registry::HasPacket<registry::Active>(0x0400, registry::Direction::Tx)) {
+    auto aim_name = service_name(prefix, msg::kTopicCmdAim);
+    auto aim_service_exp =
+      node.service_builder(aim_name).publish_subscribe<msg::AimCmd>().open_or_create();
+    auto & aim_service = unwrap_init(aim_service_exp, "创建 cmd_aim 服务");
+    auto aim_sub_exp = aim_service.subscriber_builder().create();
+    auto & aim_sub = unwrap_init(aim_sub_exp, "创建 cmd_aim 订阅者");
+    (void)aim_sub;
+    auto service_holder =
+      std::make_shared<std::decay_t<decltype(aim_service_exp)>>(std::move(aim_service_exp));
+    auto sub_holder =
+      std::make_shared<std::decay_t<decltype(aim_sub_exp)>>(std::move(aim_sub_exp));
+    poll_aim = [&board, &tx_commands, &last_latency_us, service_holder, sub_holder](int64_t now_ns) {
+      (void)service_holder;
+      auto & sub = sub_holder->value();
+      msg::AimCmd aim{};
+      bool has_aim = false;
+      auto taken = sub.receive();
+      if (!taken.has_value()) {
+        comm_warnings().report(CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdAim);
+      }
+      while (taken.has_value() && taken.value().has_value()) {
+        aim = taken.value().value().payload();
+        has_aim = true;
+        taken = sub.receive();
+        if (!taken.has_value()) {
+          comm_warnings().report(CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdAim);
+        }
+      }
+      if (has_aim) {
+        info_relay::Command cmd{};
+        cmd.shoot = aim.shoot != 0;
+        cmd.yaw = aim.yaw_rad;
+        cmd.pitch = aim.pitch_rad;
+        board.send(cmd);
+        tx_commands++;
+        if (aim.t_ns > 0 && now_ns > static_cast<int64_t>(aim.t_ns)) {
+          const int64_t us = (now_ns - static_cast<int64_t>(aim.t_ns)) / 1000;
+          last_latency_us = static_cast<uint16_t>(us > 65535 ? 65535 : us);
+        }
+      }
+    };
+  }
+  if constexpr (registry::HasPacket<registry::Active>(0x0401, registry::Direction::Tx)) {
+    auto nav_name = service_name(prefix, msg::kTopicCmdNav);
+    auto nav_service_exp =
+      node.service_builder(nav_name).publish_subscribe<msg::NavCmd>().open_or_create();
+    auto & nav_service = unwrap_init(nav_service_exp, "创建 cmd_nav 服务");
+    auto nav_sub_exp = nav_service.subscriber_builder().create();
+    auto & nav_sub = unwrap_init(nav_sub_exp, "创建 cmd_nav 订阅者");
+    (void)nav_sub;
+    auto service_holder =
+      std::make_shared<std::decay_t<decltype(nav_service_exp)>>(std::move(nav_service_exp));
+    auto sub_holder =
+      std::make_shared<std::decay_t<decltype(nav_sub_exp)>>(std::move(nav_sub_exp));
+    poll_nav = [&board, &tx_commands, service_holder, sub_holder](int64_t) {
+      (void)service_holder;
+      auto & sub = sub_holder->value();
+      msg::NavCmd nav{};
+      bool has_nav = false;
+      auto nav_taken = sub.receive();
+      if (!nav_taken.has_value()) {
+        comm_warnings().report(CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdNav);
+      }
+      while (nav_taken.has_value() && nav_taken.value().has_value()) {
+        nav = nav_taken.value().value().payload();
+        has_nav = true;
+        nav_taken = sub.receive();
+        if (!nav_taken.has_value()) {
+          comm_warnings().report(CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdNav);
+        }
+      }
+      if (has_nav) {
+        info_relay::NavCommand cmd{};
+        cmd.vx = nav.vx;
+        cmd.vy = nav.vy;
+        cmd.wz = nav.wz;
+        cmd.target_angle = 0.0;  // 线格式未携带目标航向角
+        board.send(cmd);
+        tx_commands++;
+      }
+    };
+  }
 
   logger()->info(
-    "[relay] 目标兵种={} 裁判协议={} 下位机协议={}，主题前缀 {}，开始转发", IR_ROBOT_NAME,
-    INFO_RELAY_REFEREE_YEAR, INFO_RELAY_HOST_YEAR, prefix);
+    "[relay] 目标兵种×年份={} 裁判协议={} 下位机协议={}，主题前缀 {}，开始转发",
+    registry::Active::kName, static_cast<uint16_t>(registry::Active::kYear), INFO_RELAY_HOST_YEAR,
+    prefix);
 
   // 节拍与各主题的发布周期
   constexpr auto kTick = std::chrono::microseconds(2000);          // 500Hz 主节拍
@@ -198,10 +269,8 @@ int run(const RelayConfig & cfg, const std::function<bool()> & should_exit)
   constexpr auto kHealthPeriod = std::chrono::milliseconds(100);   // 10Hz
 
   uint64_t seq_imu = 0, seq_ch = 0, seq_rb = 0, seq_gm = 0, seq_hl = 0;
-  uint64_t tx_commands = 0;  // 已写串口的下行指令数
   int64_t last_rx_ns = 0;    // 最后一次收到上行帧的时刻
   uint64_t last_frame_count = board.rx_frame_count();  // 上一拍已处理的帧计数
-  uint16_t last_latency_us = 0;  // 最近一帧 AimCmd 从视觉发出到写入串口的耗时
 
   auto next_tick = std::chrono::steady_clock::now();
   auto last_chassis = next_tick;
@@ -215,65 +284,9 @@ int run(const RelayConfig & cfg, const std::function<bool()> & should_exit)
     // 周期性汇总输出通信告警，不在错误发生点直接打日志
     comm_warnings().flush_if_due();
 
-    // ---- 下行：排空所有待处理指令，只执行最后一条 ----
-#if IR_ROBOT_SENDS_AIM
-    msg::AimCmd aim{};
-    bool has_aim = false;
-    auto taken = aim_sub.receive();
-    if (!taken.has_value()) {
-      comm_warnings().report(
-        CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdAim);
-    }
-    while (taken.has_value() && taken.value().has_value()) {
-      aim = taken.value().value().payload();
-      has_aim = true;
-      taken = aim_sub.receive();
-      if (!taken.has_value()) {
-        comm_warnings().report(
-          CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdAim);
-      }
-    }
-    if (has_aim) {
-      info_relay::Command cmd{};
-      cmd.shoot = aim.shoot != 0;
-      cmd.yaw = aim.yaw_rad;
-      cmd.pitch = aim.pitch_rad;
-      board.send(cmd);
-      tx_commands++;
-      if (aim.t_ns > 0 && now_ns > static_cast<int64_t>(aim.t_ns)) {
-        const int64_t us = (now_ns - static_cast<int64_t>(aim.t_ns)) / 1000;
-        last_latency_us = static_cast<uint16_t>(us > 65535 ? 65535 : us);
-      }
-    }
-#endif
-
-#if IR_ROBOT_SENDS_NAV
-    msg::NavCmd nav{};
-    bool has_nav = false;
-    auto nav_taken = nav_sub.receive();
-    if (!nav_taken.has_value()) {
-      comm_warnings().report(
-        CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdNav);
-    }
-    while (nav_taken.has_value() && nav_taken.value().has_value()) {
-      nav = nav_taken.value().value().payload();
-      has_nav = true;
-      nav_taken = nav_sub.receive();
-      if (!nav_taken.has_value()) {
-        comm_warnings().report(
-          CommWarningKind::IpcReceiveFailure, 0, 0, 0, msg::kTopicCmdNav);
-      }
-    }
-    if (has_nav) {
-      info_relay::NavCommand cmd{};
-      cmd.vx = nav.vx;
-      cmd.vy = nav.vy;
-      cmd.wz = nav.wz;
-      cmd.target_angle = 0.0;  // 线格式未携带目标航向角
-      board.send(cmd);
-      tx_commands++;
-    }
-#endif
+    // ---- 下行：排空所有待处理指令，只执行最后一条；没登记为 Tx 的包不生成订阅/发送路径 ----
+    if (poll_aim) poll_aim(now_ns);
+    if (poll_nav) poll_nav(now_ns);
 
     // ---- 上行：有新帧才发 Imu，避免重复样本 ----
     const uint64_t frames = board.rx_frame_count();
